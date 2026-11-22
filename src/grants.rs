@@ -717,7 +717,10 @@ pub fn for_model_gateway(token: &str) -> bool {
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
         return false;
     };
-    match serde_json::from_slice::<Value>(&bytes).ok().and_then(|c| c.get("aud").cloned()) {
+    match serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|c| c.get("aud").cloned())
+    {
         Some(Value::String(aud)) => aud == MODEL_AUDIENCE,
         Some(Value::Array(aud)) => aud.iter().any(|a| a == MODEL_AUDIENCE),
         _ => false,

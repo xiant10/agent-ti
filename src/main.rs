@@ -58,7 +58,11 @@ async fn run(
                 );
             }
         }
-        _ => return Err("usage: agent-ti serve <host.json> | check <host.json> | docs <addr>".into()),
+        _ => {
+            return Err(
+                "usage: agent-ti serve <host.json> | check <host.json> | docs <addr>".into(),
+            );
+        }
     }
     Ok(())
 }

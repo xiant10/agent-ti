@@ -1,7 +1,8 @@
 name: test
 
-# Builds and tests every push to main and every pull request. GitHub sets CI, so
-# a test that needs the database fails here instead of skipping.
+# Builds and tests every push to main and every pull request with make ci, the
+# same target a person runs. GitHub sets CI, so a test that needs the database
+# fails here instead of skipping.
 on:
   push:
     branches: ["main"]
@@ -14,5 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: make ci

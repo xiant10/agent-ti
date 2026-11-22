@@ -5,10 +5,10 @@ For coding agents working in this repo. agent-pi's runtime in Rust: several agen
 ## Build and test
 
 ```bash
-cargo build
-cargo test
-cargo clippy --all-targets
-cargo fmt
+make build     # cargo build
+make lint      # cargo fmt --check, clippy -D warnings
+make test      # cargo test; needs nothing running
+make ci        # what CI runs
 ```
 
 ## Read first

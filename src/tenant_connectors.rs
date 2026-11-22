@@ -1,5 +1,5 @@
-use crate::flights::Flights;
 use crate::control_copy::ControlCopies;
+use crate::flights::Flights;
 use crate::grants::GrantBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -182,8 +182,7 @@ impl TenantConnectors {
         };
 
         let existing_entry = self.entries.read().await.get(tenant).cloned();
-        self
-            .check_tenant(tenant, platform_tool_names, existing_entry)
+        self.check_tenant(tenant, platform_tool_names, existing_entry)
             .await
     }
 

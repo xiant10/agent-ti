@@ -183,13 +183,18 @@ fn named_changes(params: &Value, current: &Value) -> Result<Option<Value>, &'sta
     if title.is_none() && pinned.is_none() {
         return Ok(None);
     }
-    let mut metadata = params.get("metadata").cloned().unwrap_or_else(|| current.clone());
+    let mut metadata = params
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| current.clone());
     if !metadata.is_object() {
         metadata = json!({});
     }
     if let Some(title) = title {
         match title.as_str() {
-            Some(text) if text.chars().count() <= MAX_TITLE_CHARS => metadata["title"] = json!(text),
+            Some(text) if text.chars().count() <= MAX_TITLE_CHARS => {
+                metadata["title"] = json!(text)
+            }
             _ => return Err("title must be at most 200 characters"),
         }
     }
@@ -681,7 +686,9 @@ async fn prompt(
     let streams = params.get("stream") != Some(&json!(false))
         && header(headers, "accept").is_some_and(|a| a.contains("text/event-stream"));
     if streams || params.get("progress") == Some(&json!(true)) {
-        agent.hub.expect_watcher(session_id, session_state.high_water);
+        agent
+            .hub
+            .expect_watcher(session_id, session_state.high_water);
     }
     let acknowledge = params.get("progress") != Some(&json!(false));
     if !acknowledge {
@@ -1378,7 +1385,16 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                     turn_id: value["turnId"].as_str().unwrap_or_default().to_owned(),
                     ordinal,
                 });
-                open_event_stream(host.clone(), agent, p, session_id, &headers, sub_id, streamed).await
+                open_event_stream(
+                    host.clone(),
+                    agent,
+                    p,
+                    session_id,
+                    &headers,
+                    sub_id,
+                    streamed,
+                )
+                .await
             } else {
                 ok(
                     r.id,
@@ -1504,7 +1520,11 @@ fn run_result(streamed: &Streamed, status: &str, text: &str) -> Value {
         result["text"] = json!(text);
     } else {
         result["status"] = json!("unanswered");
-        result["reason"] = json!(if status == "cancelled" { "aborted" } else { "error" });
+        result["reason"] = json!(if status == "cancelled" {
+            "aborted"
+        } else {
+            "error"
+        });
     }
     json!({"jsonrpc": "2.0", "id": streamed.rpc_id, "result": result})
 }
@@ -1861,9 +1881,20 @@ mod tests {
     #[test]
     fn a_title_or_pin_merges_into_the_metadata() {
         let current = json!({"title": "Voice conversation", "skillDraft": "x"});
-        assert_eq!(named_changes(&json!({"title": "Book a room"}), &current), Ok(Some(json!({"title": "Book a room", "skillDraft": "x"}))));
-        assert_eq!(named_changes(&json!({"pinned": true}), &current), Ok(Some(json!({"title": "Voice conversation", "skillDraft": "x", "pinned": true}))));
-        assert_eq!(named_changes(&json!({"metadata": {"a": 1}}), &current), Ok(None));
+        assert_eq!(
+            named_changes(&json!({"title": "Book a room"}), &current),
+            Ok(Some(json!({"title": "Book a room", "skillDraft": "x"})))
+        );
+        assert_eq!(
+            named_changes(&json!({"pinned": true}), &current),
+            Ok(Some(
+                json!({"title": "Voice conversation", "skillDraft": "x", "pinned": true})
+            ))
+        );
+        assert_eq!(
+            named_changes(&json!({"metadata": {"a": 1}}), &current),
+            Ok(None)
+        );
         assert!(named_changes(&json!({"title": 3}), &current).is_err());
         assert!(named_changes(&json!({"title": "x".repeat(201)}), &current).is_err());
         assert!(named_changes(&json!({"pinned": "yes"}), &current).is_err());
