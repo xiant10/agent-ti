@@ -95,11 +95,16 @@ fn retry_delay(policy: &agent_ti_config::Retry, attempt: u32, after: Option<Dura
         .base_delay_ms
         .saturating_mul(1u64 << attempt.saturating_sub(1).min(20));
     let delay = Duration::from_millis(doubled.min(policy.max_delay_ms));
-    after.map_or(delay, |after| after.max(delay)).min(Duration::from_millis(policy.max_delay_ms))
+    after
+        .map_or(delay, |after| after.max(delay))
+        .min(Duration::from_millis(policy.max_delay_ms))
 }
 /// Statuses a provider or gateway answers when trying again later may work.
 fn retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+    matches!(
+        status.as_u16(),
+        408 | 425 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 /// agent-pi's floor on delta latency: a batch goes out at most every 100 ms, or at 16 KiB.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
@@ -216,7 +221,10 @@ async fn model_attempt(
             .map(Duration::from_secs);
         let body = response.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE || context_overflow(&body) {
-            return Err(Failure::fatal(ExecutionError::ContextOverflow, "context overflow"));
+            return Err(Failure::fatal(
+                ExecutionError::ContextOverflow,
+                "context overflow",
+            ));
         }
         let detail = format!("{status}: {}", body.chars().take(200).collect::<String>());
         return Err(if retryable_status(status) {
@@ -294,7 +302,9 @@ async fn model_attempt(
     if !reply.finished {
         return Err(Failure::transient("the stream ended before the answer did"));
     }
-    reply.finish().map_err(|e| Failure::fatal(e, "answer too long"))
+    reply
+        .finish()
+        .map_err(|e| Failure::fatal(e, "answer too long"))
 }
 /// A chat-completions answer assembled from its stream.
 #[derive(Default)]
@@ -436,7 +446,6 @@ pub struct McpTool {
     /// `/mcp/modules` puts it in `_meta`, as `t10/module`).
     pub owner: Option<String>,
 }
-/// One JSON-RPC exchange over Streamable HTTP; the response may be JSON or an SSE stream.
 tokio::task_local! {
     /// What belongs to one tool call: its turn, session and trace, for the tool gateway's spans
     /// and audit record. A connection may be shared, so it doesn't belong on the client.
@@ -539,6 +548,7 @@ impl McpClient<'_> {
         }
         r
     }
+    /// One JSON-RPC exchange over Streamable HTTP; the response may be JSON or an SSE stream.
     async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
         let response = self
             .request(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))

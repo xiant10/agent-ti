@@ -411,16 +411,16 @@ impl AgentStore {
         for row in rows {
             let payload: String = row.get(0);
             if let Ok(m) = decode::<Message>(&payload) {
-                if request.is_none() {
-                    if let Some(call) = m.tool_calls.iter().find(|c| c.id == call_id) {
-                        tool_name = Some(call.name.clone());
-                        request = Some(json!({
-                            "type": "toolCall",
-                            "id": call.id,
-                            "name": call.name,
-                            "arguments": call.arguments,
-                        }));
-                    }
+                if request.is_none()
+                    && let Some(call) = m.tool_calls.iter().find(|c| c.id == call_id)
+                {
+                    tool_name = Some(call.name.clone());
+                    request = Some(json!({
+                        "type": "toolCall",
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }));
                 }
                 if response.is_none()
                     && m.role == "tool"
@@ -441,12 +441,11 @@ impl AgentStore {
             }
         }
 
-        if let Some(ref name) = tool_name {
-            if let Some(resp) = response.as_mut() {
-                if resp.get("toolName").is_none() {
-                    resp["toolName"] = json!(name);
-                }
-            }
+        if let Some(ref name) = tool_name
+            && let Some(resp) = response.as_mut()
+            && resp.get("toolName").is_none()
+        {
+            resp["toolName"] = json!(name);
         }
 
         if request.is_none() && response.is_none() {
