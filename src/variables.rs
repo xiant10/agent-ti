@@ -681,6 +681,17 @@ mod tests {
     }
 
     #[test]
+    fn picks_from_a_module_record_search() {
+        let raw = "<module_record module=\"collab\">\n{\"objects\":[{\"ref\":\"collab:work_item:wi_1\",\"title\":\"Fix pump\"},{\"ref\":\"collab:work_item:wi_2\",\"title\":\"Call Li\"}],\"next_cursor\":\"\"}\n</module_record>";
+        let (info, _) = crate::flow::summarize_output(raw, false);
+        assert_eq!(pick(&info, "count"), Some(json!(2)));
+        assert_eq!(
+            pick(&info, "items[].title"),
+            Some(json!(["Fix pump", "Call Li"]))
+        );
+    }
+
+    #[test]
     fn renders_a_fixed_text_only_when_its_values_are_there() {
         let mut values = BTreeMap::new();
         values.insert(

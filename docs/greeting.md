@@ -54,11 +54,13 @@ In `agent.json`, at the top level, because calls reuse the conversation's own pr
 },
 "variables": {
   "tasks.overdue": {
-    "tool": "collab:work_list", "args": { "view": "owned", "due": "overdue" }, "pick": "count",
+    "tool": "collab:work_search", "args": { "type": "work_item", "filter": { "and": [
+      { "property": "relation", "op": "eq", "value": "owner" }, { "property": "overdue", "op": "eq", "value": true } ] } }, "pick": "count",
     "description": "How many of the caller's tasks are overdue"
   },
   "tasks.doing": {
-    "tool": "collab:work_list", "args": { "view": "owned", "status": "doing" }, "pick": "items[].title",
+    "tool": "collab:work_search", "args": { "type": "work_item", "filter": { "and": [
+      { "property": "relation", "op": "eq", "value": "owner" }, { "property": "status", "op": "eq", "value": "doing" } ] }, "limit": 5 }, "pick": "items[].title",
     "description": "Titles of the caller's tasks in progress", "ttlMs": 60000
   }
 }
@@ -105,7 +107,7 @@ The flow template syntax (`{{ }}`) plus a quoted default after `??`. No conditio
 | `client` | anything the client sent, such as `client.screen` | `session.greet`'s `client`, which the voice worker copies from the caller's `t10.client.*` room attributes |
 | any other | as configured | a tool variable in `variables`, or a plugin's namespace |
 
-**Tool variables** call one of the agent's tools as the caller. `args` are the tool's arguments. `pick` takes a field of the result after the flow summary (`count`, `items`, `firstName` …); `[]` maps over a list (`items[].title`). `ttlMs` (default 60000, 0 to 600000) caches the value per tenant and user. A tool variable's namespace can't be a built-in one.
+**Tool variables** call one of the agent's tools as the caller. `args` are the tool's arguments. `pick` takes a field of the result after the flow summary (`count`, `items`, `firstName` …), which reads the JSON inside a module's `<module_record>` tag and takes a search's `objects` as its items; `[]` maps over a list (`items[].title`). `ttlMs` (default 60000, 0 to 600000) caches the value per tenant and user. A tool variable's namespace can't be a built-in one.
 
 **Plugins** add namespaces with `variable_namespaces()` and answer `resolve_variables(ctx, names)`.
 

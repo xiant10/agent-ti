@@ -310,8 +310,22 @@ pub fn evaluate_condition(expr: &str, context: &FlowContext) -> bool {
     }
 }
 
+/// A module's tool answers its JSON inside one `<module_record module="…">` tag,
+/// which marks it as data for the model; a summary reads the JSON inside.
+fn unwrap_record(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("<module_record") || !trimmed.ends_with("</module_record>") {
+        return raw;
+    }
+    match trimmed.find('>') {
+        Some(open) => &trimmed[open + 1..trimmed.len() - "</module_record>".len()],
+        None => raw,
+    }
+}
+
 /// What later steps can read of a tool's output: `count`, `items`, `firstId`, `firstName`, ...
 pub(crate) fn summarize_output(raw: &str, is_error: bool) -> (Value, String) {
+    let raw = unwrap_record(raw);
     let trimmed = raw.trim();
     let parsed = (trimmed.starts_with('{') || trimmed.starts_with('['))
         .then(|| serde_json::from_str::<Value>(raw).ok())
@@ -325,6 +339,8 @@ pub(crate) fn summarize_output(raw: &str, is_error: bool) -> (Value, String) {
         Some(Value::Object(record)) => {
             let keys = [
                 "items",
+                // A module's ontology search (the generated <prefix>_search).
+                "objects",
                 "companies",
                 "contacts",
                 "deals",
