@@ -391,6 +391,16 @@ pub(crate) fn summarize_output(raw: &str, is_error: bool) -> (Value, String) {
         "isError": is_error,
         "raw": raw,
     });
+    // A module's ontology search counts every match, not just this page.
+    for key in ["total", "total_capped"] {
+        if let Some(v) = info["data"]
+            .get(key)
+            .filter(|v| v.is_number() || v.is_boolean())
+            .cloned()
+        {
+            info[key] = v;
+        }
+    }
     if let Some(id) = items_first(&info, &["id", "companyId"]) {
         info["firstId"] = json!(id);
     }
