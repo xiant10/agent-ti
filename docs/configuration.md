@@ -132,7 +132,7 @@ agent-ti reads an unmodified agent-pi `agent.json`. The same file runs on both r
   "models": {
     "chat": {
       "provider": "openai-compatible",
-      "modelId": "${CHAT_MODEL_ID:-qwen3.5-flash}",
+      "modelId": "${CHAT_MODEL_ID:-smart}",
       "baseUrl": "${LLM_BASE_URL:-http://ai-gateway-llm:7200/v1}",
       "apiKeyEnv": "LLM_API_KEY",
       "contextWindow": 128000,
