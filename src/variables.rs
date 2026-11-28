@@ -692,6 +692,21 @@ mod tests {
     }
 
     #[test]
+    fn picks_a_search_total_past_its_page() {
+        let objects: Vec<String> = (0..50)
+            .map(|i| format!("{{\"ref\":\"collab:work_item:wi_{i}\",\"title\":\"Late\"}}"))
+            .collect();
+        let raw = format!(
+            "<module_record module=\"collab\">\n{{\"objects\":[{}],\"total\":73,\"total_capped\":false}}\n</module_record>",
+            objects.join(",")
+        );
+        let (info, _) = crate::flow::summarize_output(&raw, false);
+        assert_eq!(pick(&info, "count"), Some(json!(50)));
+        assert_eq!(pick(&info, "total"), Some(json!(73)));
+        assert_eq!(pick(&info, "total_capped"), Some(json!(false)));
+    }
+
+    #[test]
     fn renders_a_fixed_text_only_when_its_values_are_there() {
         let mut values = BTreeMap::new();
         values.insert(
