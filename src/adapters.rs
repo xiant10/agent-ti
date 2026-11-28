@@ -137,8 +137,6 @@ pub async fn model(
         );
         if request.answer_only {
             body["tool_choice"] = json!("none");
-        } else if let Some(name) = &request.force_tool {
-            body["tool_choice"] = json!({"type":"function","function":{"name":name}});
         }
     }
     let mut attempt = 0;

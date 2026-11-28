@@ -298,7 +298,6 @@ async fn summarize(
         tools: vec![],
         max_output_tokens: max_output.min(u32::MAX as u64) as u32,
         answer_only: false,
-        force_tool: None,
     };
     let run_token = crate::worker::model_token(agent, model, work).await;
     let call = adapters::ModelCall {

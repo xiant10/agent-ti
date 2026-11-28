@@ -315,18 +315,20 @@ async fn a_round_of_only_handover_tools_ends_the_turn() {
 }
 
 #[tokio::test]
-async fn the_first_tool_is_forced_on_the_first_call_only() {
-    let mut forced = spec();
-    forced.first_tool = Some("echo".into());
+async fn the_first_tool_is_asked_for_not_forced() {
+    let mut asked = spec();
+    asked.first_tool = Some("echo".into());
+    asked.max_tool_rounds = 2;
     let model = Recorder(
         Mutex::new(vec![
             reply(calls(vec![call("a", "echo", json!({"v":1}))])),
+            reply(calls(vec![call("b", "echo", json!({"v":2}))])),
             reply(Message::text("assistant", "found")),
         ]),
         Mutex::new(vec![]),
     );
     execute(
-        &forced,
+        &asked,
         vec![Message::text("user", "look it up")],
         echo(),
         &model,
@@ -336,11 +338,52 @@ async fn the_first_tool_is_forced_on_the_first_call_only() {
     .await
     .unwrap();
     let requests = model.1.lock().unwrap();
-    assert_eq!(
-        requests
+    let line = agent_ti_core::first_tool_line("echo");
+    let asks = |r: &ModelRequest| {
+        r.messages
             .iter()
-            .map(|r| r.force_tool.clone())
-            .collect::<Vec<_>>(),
-        [Some("echo".to_string()), None]
+            .any(|m| m.role == "system" && m.content.contains(&line))
+    };
+    // Every round that can call tools carries the same line, and the last, with tools off,
+    // doesn't. Nothing forces a call: the request has no field for it.
+    assert_eq!(
+        requests.iter().map(asks).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert_eq!(
+        requests.iter().map(|r| r.answer_only).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(
+        !serde_json::to_string(&requests[0])
+            .unwrap()
+            .contains("force")
+    );
+}
+
+#[tokio::test]
+async fn the_first_tool_is_not_asked_for_when_it_is_not_offered() {
+    let mut asked = spec();
+    asked.first_tool = Some("missing".into());
+    let model = Recorder(
+        Mutex::new(vec![reply(Message::text("assistant", "hi"))]),
+        Mutex::new(vec![]),
+    );
+    execute(
+        &asked,
+        vec![Message::text("user", "hi")],
+        echo(),
+        &model,
+        &Echo,
+        4096,
+    )
+    .await
+    .unwrap();
+    let requests = model.1.lock().unwrap();
+    assert!(
+        !requests[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("missing"))
     );
 }

@@ -487,7 +487,6 @@ impl Greeting<'_> {
             tools: vec![],
             max_output_tokens: MAX_OUTPUT_TOKENS,
             answer_only: false,
-            force_tool: None,
         };
         let work = self.work();
         let run_token = crate::worker::model_token(agent, config, &work).await;

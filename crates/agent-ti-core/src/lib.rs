@@ -9,6 +9,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
 /// Added to the instructions for the last round, when tools are off.
 pub const LAST_ROUND: &str = "This is the last step for this message, and tools are off. Reply now in text from what the tools returned, and say in one line what you couldn't finish.";
+/// Added to the instructions while the first tool is offered. A model is told, not forced:
+/// the newest models refuse a forced `tool_choice`, and some refuse it in reasoning modes.
+pub fn first_tool_line(name: &str) -> String {
+    format!(
+        "For each new message, call the {name} tool before you answer, and answer from what it returns rather than from memory."
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct ExecutionSpec {
@@ -22,8 +29,9 @@ pub struct ExecutionSpec {
     /// whose calls are all these, and all succeed, ends the turn. Any text the model wrote
     /// with the calls is the reply.
     pub end_turn_tools: Vec<String>,
-    /// A tool the first model call must call, when it's offered: for work that has to start
-    /// by looking something up.
+    /// A tool the model is told to call before it answers, while it's offered: for work that
+    /// has to start by looking something up. It's an instruction, not a forced call, so a
+    /// model can still answer without it.
     pub first_tool: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -114,9 +122,6 @@ pub struct ModelRequest {
     /// calls, but none may be called.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
-    /// The one tool this call must call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub force_tool: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelReply {
@@ -313,6 +318,15 @@ pub async fn execute_with_hooks(
         // turn failing with nothing to show.
         let last = round == spec.max_tool_rounds;
         let mut instructions = spec.instructions.clone();
+        // The same line on every round that can call tools, so the instructions stay a stable
+        // prefix a provider can cache.
+        if let Some(name) = spec
+            .first_tool
+            .as_ref()
+            .filter(|name| !last && names.contains(*name))
+        {
+            instructions.push(first_tool_line(name));
+        }
         if last && !tools.is_empty() {
             instructions.push(LAST_ROUND.into());
         }
@@ -323,10 +337,6 @@ pub async fn execute_with_hooks(
                 tools: tools.clone(),
                 max_output_tokens: spec.max_output_tokens,
                 answer_only: last && !tools.is_empty(),
-                force_tool: spec
-                    .first_tool
-                    .clone()
-                    .filter(|name| round == 0 && !last && tools.iter().any(|t| &t.name == name)),
             })
             .await?;
         if reply.message.role != "assistant"

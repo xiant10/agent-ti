@@ -287,7 +287,6 @@ impl Ack {
             tools: vec![],
             max_output_tokens: MAX_OUTPUT_TOKENS,
             answer_only: false,
-            force_tool: None,
         };
         let config = &self.agent.config.models[&self.settings.model];
         let run_token = crate::worker::model_token(&self.agent, config, &self.work).await;

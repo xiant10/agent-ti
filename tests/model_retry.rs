@@ -106,7 +106,6 @@ async fn run(
         tools: vec![],
         max_output_tokens: 100,
         answer_only: false,
-        force_tool: None,
     };
     let mut sink = Sink::default();
     let reply = adapters::model(&reqwest::Client::new(), call, &work, request, &mut sink)
