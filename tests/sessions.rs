@@ -160,7 +160,7 @@ async fn an_unsafe_step_cut_off_by_a_crash_is_interrupted_and_crash_loops_park()
             .record(&old, "tool:1", json!("stale"), None)
             .await
             .unwrap_err(),
-        StoreError::Conflict
+        StoreError::Fenced
     );
     // Not repeated: the worker records `interrupted` for the model and carries on.
     assert_eq!(

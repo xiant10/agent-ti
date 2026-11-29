@@ -13,7 +13,7 @@ mod notices;
 pub use archive::{ArchiveHold, ArchivedHeader, OutboxMessage, OutboxRow};
 pub use leases::{GRACE_MS, LEASE_MS};
 pub use maintenance::Pruned;
-pub use notices::{Notice, Notices};
+pub use notices::{Notice, Notices, ShipperLock};
 
 type Committed = Vec<(String, DurableEvent)>;
 mod tasks;
@@ -1097,13 +1097,18 @@ impl AgentStore {
         w: &Work,
         uncancelled: bool,
     ) -> StoreResult<()> {
-        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4 AND status='running' AND attempt=$5 AND (cancel_requested=0 OR $6=0)")
-            .bind(&w.scope.tenant_id).bind(&w.scope.agent_id).bind(&w.session_id).bind(&w.command_id).bind(w.attempt).bind(i64::from(uncancelled)).fetch_one(&mut **tx).await.map_err(db)?;
-        if active == 0 {
-            Err(StoreError::Conflict)
-        } else {
-            Ok(())
+        let row = sqlx::query("SELECT status,attempt,cancel_requested FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
+            .bind(&w.scope.tenant_id).bind(&w.scope.agent_id).bind(&w.session_id).bind(&w.command_id).fetch_optional(&mut **tx).await.map_err(db)?;
+        let Some(row) = row else {
+            return Err(StoreError::Fenced);
+        };
+        if row.get::<String, _>(0) != "running" || row.get::<i64, _>(1) != w.attempt {
+            return Err(StoreError::Fenced);
         }
+        if uncancelled && row.get::<i64, _>(2) != 0 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
     }
     pub async fn prepare(&self, w: &Work, op: Operation) -> StoreResult<Prepared> {
         let input_digest = digest(&op.input);
@@ -1201,7 +1206,7 @@ impl AgentStore {
         let row=sqlx::query("SELECT status,attempt,cancel_requested FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
             .bind(&w.scope.tenant_id).bind(&w.scope.agent_id).bind(&w.session_id).bind(&w.command_id).fetch_one(&mut *tx).await.map_err(db)?;
         if row.get::<String, _>(0) != "running" || row.get::<i64, _>(1) != w.attempt {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::Fenced);
         }
         if row.get::<i64, _>(2) != 0 && completion.status != "cancelled" {
             completion.status = "cancelled".into();

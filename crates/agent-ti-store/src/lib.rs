@@ -15,7 +15,8 @@ use std::{
 mod sessions;
 pub use sessions::{
     ArchiveHold, ArchivedHeader, Ended, GRACE_MS, LEASE_MS, Notice, Notices, OutboxMessage,
-    OutboxRow, Pruned, SessionUsage, Settled, Summary, TaskMessage, TaskRow, UnattendedBudget,
+    OutboxRow, Pruned, SessionUsage, Settled, ShipperLock, Summary, TaskMessage, TaskRow,
+    UnattendedBudget,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,8 +118,9 @@ pub enum StoreError {
     Invalid,
     /// The file belongs to another agent.
     WrongAgent(String),
-    /// Another live process already runs as this replica on the shared store.
-    ReplicaInUse,
+    /// The run's command isn't running under this attempt any more: another replica took it
+    /// over (or it ended). The run must stop without writing.
+    Fenced,
 }
 #[derive(Clone, Debug)]
 pub struct TranscriptEntry {

@@ -1530,6 +1530,9 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
                 }
             }
         }
+        Err(StoreError::Fenced) => {
+            tracing::warn!(agent = %agent.name, session_id = %work.session_id, "run ended without writing: another replica took it over");
+        }
         Err(e) => {
             tracing::error!(agent = %agent.name, error = ?e, "terminal checkpoint failed; this agent stops admitting work");
             agent.accepting.store(false, Ordering::SeqCst);
@@ -1667,6 +1670,13 @@ pub async fn keep_lease(host: Arc<Host>, agent: Arc<Agent>) {
     let mut tick = tokio::time::interval(HEARTBEAT);
     while host.accepting.load(Ordering::SeqCst) {
         tick.tick().await;
+        // First: a process that was paused past the point where others may take its runs stops
+        // them before anything else, even if a heartbeat would now get through.
+        if !fenced && renewed.elapsed() >= FENCE_AFTER {
+            let n = host.scheduler.fence(&agent.name);
+            fenced = true;
+            tracing::error!(agent = %agent.name, runs = n, "lease not renewed in time; stopped this replica's runs for another to continue");
+        }
         match agent.store.heartbeat().await {
             Ok(true) => {
                 renewed = Instant::now();
@@ -1690,11 +1700,6 @@ pub async fn keep_lease(host: Arc<Host>, agent: Arc<Agent>) {
                 agent.accepting.store(false, Ordering::SeqCst);
             }
             Err(e) => tracing::warn!(agent = %agent.name, error = ?e, "lease heartbeat failed"),
-        }
-        if !fenced && renewed.elapsed() >= FENCE_AFTER {
-            let n = host.scheduler.fence(&agent.name);
-            fenced = true;
-            tracing::error!(agent = %agent.name, runs = n, "lease not renewed in time; stopped this replica's runs for another to continue");
         }
         match agent.store.requeue_expired().await {
             Ok(n) if n > 0 => {

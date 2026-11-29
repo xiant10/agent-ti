@@ -430,7 +430,10 @@ impl Archive {
 
     /// While draining: once nothing waits to ship and nothing runs, says so, once.
     async fn check_drained(&self) -> Result<(), String> {
-        if !self.draining.load(Ordering::SeqCst) {
+        // A replica of a shared store needs no drain: the others serve its sessions.
+        if !self.draining.load(Ordering::SeqCst)
+            || self.store.dialect() == agent_ti_store::Dialect::Postgres
+        {
             self.drained.store(false, Ordering::SeqCst);
             self.drained_reported.store(false, Ordering::SeqCst);
             return Ok(());
@@ -559,7 +562,28 @@ pub async fn run(host: Arc<Host>, agent: Arc<Agent>) {
         let (archive, agent) = (archive.clone(), agent.clone());
         tokio::spawn(async move {
             let mut failures = 0u32;
+            let shared = agent.store.dialect() == agent_ti_store::Dialect::Postgres;
+            let mut lock: Option<agent_ti_store::ShipperLock> = None;
             loop {
+                // On a shared store one replica ships at a time, so records go out once, in order.
+                if shared {
+                    if let Some(held) = lock.as_mut()
+                        && !held.held().await
+                    {
+                        tracing::warn!(agent = %agent.name, "lost the archive shipping lock");
+                        lock = None;
+                    }
+                    if lock.is_none() {
+                        lock = agent.store.try_ship_lock().await.ok().flatten();
+                        if lock.is_some() {
+                            tracing::info!(agent = %agent.name, "this replica ships the shared store's archive");
+                        }
+                    }
+                    if lock.is_none() {
+                        tokio::time::sleep(Duration::from_secs(archive.cfg.feed_seconds)).await;
+                        continue;
+                    }
+                }
                 match archive.ship(&agent).await {
                     Ok(true) => {
                         failures = 0;

@@ -125,3 +125,37 @@ impl AgentStore {
             .collect()
     }
 }
+
+/// The right to ship a shared store's archive outbox: one replica holds it at a time, as a
+/// session-level advisory lock on a connection of its own, released when that closes.
+pub struct ShipperLock {
+    conn: sqlx::AnyConnection,
+}
+impl ShipperLock {
+    /// Whether the lock is still held: its connection still answers.
+    pub async fn held(&mut self) -> bool {
+        sqlx::query("SELECT 1")
+            .execute(&mut self.conn)
+            .await
+            .is_ok()
+    }
+}
+impl AgentStore {
+    /// Takes the shipping lock if no other replica holds it. Always granted on a local store.
+    pub async fn try_ship_lock(&self) -> StoreResult<Option<ShipperLock>> {
+        let Some(url) = &self.url else {
+            return Ok(None);
+        };
+        let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(url)
+            .await
+            .map_err(db)?;
+        let got: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN pg_try_advisory_lock(7411, hashtext($1)) THEN 1 ELSE 0 END",
+        )
+        .bind(&self.channel)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(db)?;
+        Ok((got == 1).then_some(ShipperLock { conn }))
+    }
+}

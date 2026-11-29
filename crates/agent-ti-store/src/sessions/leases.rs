@@ -23,34 +23,21 @@ impl AgentStore {
     pub(crate) fn replica_name(&self) -> Option<String> {
         self.replica.get().map(|(name, _)| name.clone())
     }
-    /// Registers this process as replica `name`. On a shared store a name another live process
-    /// holds (a heartbeat within the lease, from another incarnation) is refused.
+    /// Registers this process as replica `name`, as a new incarnation. A restarted process takes
+    /// its name over at once; an old one still alive finds it taken at its next heartbeat and
+    /// stops, and the attempt check fences whatever it was running.
     pub async fn register(&self, name: &str) -> StoreResult<()> {
         let incarnation = uuid::Uuid::new_v4().simple().to_string();
-        let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
-        let now = self.db_now();
-        let live: i64 = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM replicas WHERE instance=$1 AND heartbeat_at>{now}-$2"
-        ))
-        .bind(name)
-        .bind(LEASE_MS)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
-        if live > 0 && self.dialect == Dialect::Postgres {
-            return Err(StoreError::ReplicaInUse);
-        }
         sqlx::query(&format!(
-            "INSERT INTO replicas(instance,incarnation,heartbeat_at) VALUES($1,$2,{now}) \
-             ON CONFLICT(instance) DO UPDATE SET incarnation=excluded.incarnation,heartbeat_at=excluded.heartbeat_at"
+            "INSERT INTO replicas(instance,incarnation,heartbeat_at) VALUES($1,$2,{}) \
+             ON CONFLICT(instance) DO UPDATE SET incarnation=excluded.incarnation,heartbeat_at=excluded.heartbeat_at",
+            self.db_now()
         ))
         .bind(name)
         .bind(&incarnation)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
         .map_err(db)?;
-        tx.commit().await.map_err(db)?;
         let _ = self.replica.set((name.into(), incarnation));
         Ok(())
     }

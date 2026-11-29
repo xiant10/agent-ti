@@ -119,6 +119,14 @@ fn misdirected(agent: &Agent, id: &str) -> Option<Response> {
     if instance == format!("{}.{}", agent.name, agent.instance_id) {
         return None;
     }
+    // On a shared store every replica of the pool serves every session of it.
+    if agent.store.dialect() == agent_ti_store::Dialect::Postgres
+        && instance
+            .strip_prefix(&agent.name)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        return None;
+    }
     let mut response = fail(
         StatusCode::MISDIRECTED_REQUEST,
         "session belongs to another instance",
@@ -221,6 +229,9 @@ fn capabilities(agent: &Agent) -> Vec<&'static str> {
     let mut out = CAPABILITIES.to_vec();
     if agent.archive.is_some() {
         out.push("archive");
+    }
+    if agent.store.dialect() == agent_ti_store::Dialect::Postgres {
+        out.push("sharedStore");
     }
     out
 }
@@ -1842,13 +1853,7 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
             .store
             .register(&agent.instance_id)
             .await
-            .map_err(|e| match e {
-                StoreError::ReplicaInUse => format!(
-                    "{}: another live process already runs as replica {:?} on this store; give each replica its own instanceId",
-                    agent.name, agent.instance_id
-                ),
-                e => format!("{}: registering the replica: {e:?}", agent.name),
-            })?;
+            .map_err(|e| format!("{}: registering the replica: {e:?}", agent.name))?;
         let n = agent
             .store
             .recover()

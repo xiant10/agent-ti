@@ -118,11 +118,11 @@ async fn a_lapsed_lease_is_taken_over_and_the_stale_runner_is_fenced() {
     // r0 comes back: every write of its run is refused.
     assert_eq!(
         a.record(&on_a, "tool:1", json!({"sent": true}), None).await,
-        Err(StoreError::Conflict)
+        Err(StoreError::Fenced)
     );
     assert_eq!(
         a.finish(&on_a, done("from r0")).await,
-        Err(StoreError::Conflict)
+        Err(StoreError::Fenced)
     );
     b.finish(&on_b, done("from r1")).await.unwrap();
 
@@ -157,16 +157,13 @@ async fn a_replica_runs_what_it_admitted_first_and_others_after_a_grace() {
 }
 
 #[tokio::test]
-async fn one_live_process_per_replica_name() {
+async fn a_restarted_process_takes_its_name_over_and_the_old_one_finds_out() {
     let Some((url, agent, a, b)) = pair().await else {
         return;
     };
     let c = AgentStore::open_postgres(&url, &agent, limits())
         .await
         .unwrap();
-    assert_eq!(c.register("r0").await, Err(StoreError::ReplicaInUse));
-    // A clean shutdown gives the name up at once.
-    a.deregister().await;
     c.register("r0").await.unwrap();
     assert!(c.heartbeat().await.unwrap());
     // The old process finds its name taken.
