@@ -1709,6 +1709,66 @@ pub async fn keep_lease(host: Arc<Host>, agent: Arc<Agent>) {
     }
 }
 
+/// Follows other replicas' notices on a shared store: their commits reach this replica's streams,
+/// read from the store in order, and their cancels reach the runs here. After a lost connection
+/// it reconnects and catches every followed session up, so no event is missed.
+pub async fn follow_notices(host: Arc<Host>, agent: Arc<Agent>) {
+    while host.accepting.load(Ordering::SeqCst) {
+        let mut notices = match agent.store.notices().await {
+            Ok(Some(n)) => n,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(agent = %agent.name, error = ?e, "listening for other replicas failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        for session in agent.hub.followed() {
+            catch_up(&agent, &session).await;
+        }
+        loop {
+            match notices.next().await {
+                Ok(agent_ti_store::Notice::Events { session, sequence }) => {
+                    if agent
+                        .hub
+                        .delivered(&session)
+                        .is_some_and(|at| at < sequence)
+                    {
+                        catch_up(&agent, &session).await;
+                    }
+                }
+                Ok(agent_ti_store::Notice::Cancel(commands)) => {
+                    host.scheduler.cancel(&commands);
+                    host.scheduler.wake();
+                }
+                Err(e) => {
+                    tracing::warn!(agent = %agent.name, error = ?e, "lost the other replicas' notices; reconnecting");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Delivers a followed session's committed events this process hasn't, in order.
+async fn catch_up(agent: &Agent, session: &str) {
+    while let Some(after) = agent.hub.delivered(session) {
+        match agent.store.events_since(session, after, 500).await {
+            Ok(events) if !events.is_empty() => agent.hub.committed(
+                events
+                    .into_iter()
+                    .map(|e| (session.to_owned(), e))
+                    .collect(),
+            ),
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(agent = %agent.name, session_id = %session, error = ?e, "catching a stream up failed");
+                return;
+            }
+        }
+    }
+}
+
 /// The run's token for a model call, when the model's identity headers send one.
 pub(crate) async fn model_token(
     agent: &Agent,

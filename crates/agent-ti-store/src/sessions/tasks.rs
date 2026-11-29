@@ -203,8 +203,7 @@ impl AgentStore {
         .await
         .map_err(db)?;
         let started = task_row(&row);
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Some(started))
     }
     pub async fn task_set_child(
@@ -304,8 +303,7 @@ impl AgentStore {
             "working",
         )
         .await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Ok(()))
     }
     /// Messages not yet moved, oldest first, across this agent's sessions.
@@ -393,8 +391,7 @@ impl AgentStore {
             )
             .await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
     /// Ends a live task as `stopped` or `expired`, with an optional report to the parent (`wanted`
@@ -453,8 +450,7 @@ impl AgentStore {
             status,
         )
         .await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Some(task.child))
     }
     /// A run's deadline passed: mark it, once, so the settled input reports a timeout. False if it

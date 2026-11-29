@@ -194,3 +194,48 @@ async fn a_restart_queues_only_its_own_runs_again() {
     b.close().await;
     testing::drop_schema(&url, &agent).await;
 }
+
+async fn wait(n: &mut Notices) -> Notice {
+    tokio::time::timeout(std::time::Duration::from_secs(5), n.next())
+        .await
+        .expect("a notice in time")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn commits_and_cancels_reach_the_other_replica_and_not_their_own() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    let mut on_a = a.notices().await.unwrap().unwrap();
+    let mut on_b = b.notices().await.unwrap().unwrap();
+    let id = "ti.r0.5";
+    a.create(create(id)).await.unwrap();
+    a.admit(submit(id, "hello")).await.unwrap();
+    let Notice::Events { session, sequence } = wait(&mut on_b).await else {
+        panic!("an events notice first");
+    };
+    assert_eq!(session, id);
+    let events = b.events_since(id, 0, 100).await.unwrap();
+    assert_eq!(events.last().unwrap().sequence, sequence);
+
+    let run = claim_next(&a).await.unwrap();
+    // A cancel sent to r1 names r0's run, and only r0 needs it.
+    let running = b.cancel(&scope(), id, "stop").await.unwrap();
+    assert_eq!(running, vec![run.command_id.clone()]);
+    loop {
+        match wait(&mut on_a).await {
+            Notice::Cancel(commands) => {
+                assert_eq!(commands, vec![run.command_id.clone()]);
+                break;
+            }
+            Notice::Events { .. } => {}
+        }
+    }
+    // r0 never hears its own commits back.
+    let mine = tokio::time::timeout(std::time::Duration::from_millis(300), on_a.next()).await;
+    assert!(mine.is_err(), "no notice of r0's own commits: {mine:?}");
+    a.close().await;
+    b.close().await;
+    testing::drop_schema(&url, &agent).await;
+}

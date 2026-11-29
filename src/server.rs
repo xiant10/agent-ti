@@ -1902,6 +1902,7 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
         }
         if agent.store.dialect() == agent_ti_store::Dialect::Postgres {
             tokio::spawn(worker::keep_lease(host.clone(), agent.clone()));
+            tokio::spawn(worker::follow_notices(host.clone(), agent.clone()));
         }
     }
     let scheduler = tokio::spawn(worker::schedule(host.clone()));

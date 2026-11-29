@@ -14,8 +14,8 @@ use std::{
 
 mod sessions;
 pub use sessions::{
-    ArchiveHold, ArchivedHeader, Ended, GRACE_MS, LEASE_MS, OutboxMessage, OutboxRow, Pruned,
-    SessionUsage, Settled, Summary, TaskMessage, TaskRow, UnattendedBudget,
+    ArchiveHold, ArchivedHeader, Ended, GRACE_MS, LEASE_MS, Notice, Notices, OutboxMessage,
+    OutboxRow, Pruned, SessionUsage, Settled, Summary, TaskMessage, TaskRow, UnattendedBudget,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +313,9 @@ pub struct AgentStore {
     readers: AnyPool,
     dialect: Dialect,
     begin: String,
+    /// Postgres: the database, for the notice listener, and the schema, which is the channel.
+    url: Option<String>,
+    channel: String,
     /// This process as a replica: its name, and its incarnation (`register`).
     replica: std::sync::OnceLock<(String, String)>,
     listener: std::sync::OnceLock<CommitListener>,
@@ -385,6 +388,8 @@ impl AgentStore {
             readers,
             dialect: Dialect::Sqlite,
             begin: begin_statement(Dialect::Sqlite, ""),
+            url: None,
+            channel: String::new(),
             replica: std::sync::OnceLock::new(),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
@@ -434,6 +439,8 @@ impl AgentStore {
             pool,
             dialect: Dialect::Postgres,
             begin: begin_statement(Dialect::Postgres, schema),
+            url: Some(url.into()),
+            channel: schema.into(),
             replica: std::sync::OnceLock::new(),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),

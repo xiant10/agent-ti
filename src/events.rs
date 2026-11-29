@@ -323,6 +323,27 @@ impl Hub {
         live.progress = (payload["phase"] != "finished").then(|| (run.to_owned(), payload.clone()));
         live.publish(payload);
     }
+    /// The last committed event this process delivered for a session it follows, or none.
+    pub fn delivered(&self, session: &str) -> Option<i64> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|live| live.high_water)
+    }
+    /// Sessions someone follows, or is about to.
+    pub fn followed(&self) -> Vec<String> {
+        let now = Instant::now();
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, live)| {
+                live.tx.receiver_count() > 0 || live.expected.is_some_and(|until| until > now)
+            })
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
     /// A prompt will stream this session's events: it counts as watched before its stream opens.
     pub fn expect_watcher(&self, session: &str, stored: i64) {
         let mut sessions = self.sessions.lock().unwrap();

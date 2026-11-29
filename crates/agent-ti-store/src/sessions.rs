@@ -9,9 +9,11 @@ use tokio::sync::SemaphorePermit;
 mod archive;
 mod leases;
 mod maintenance;
+mod notices;
 pub use archive::{ArchiveHold, ArchivedHeader, OutboxMessage, OutboxRow};
 pub use leases::{GRACE_MS, LEASE_MS};
 pub use maintenance::Pruned;
+pub use notices::{Notice, Notices};
 
 type Committed = Vec<(String, DurableEvent)>;
 mod tasks;
@@ -664,8 +666,7 @@ impl AgentStore {
             )
             .await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Admission {
             command_id: command,
             ordinal,
@@ -705,6 +706,10 @@ impl AgentStore {
         if inserted > 0 {
             running = sqlx::query_scalar("UPDATE commands SET cancel_requested=1 WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status='running' RETURNING command_id")
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(id).fetch_all(&mut *tx).await.map_err(db)?;
+            if !running.is_empty() {
+                // The run may be on another replica.
+                self.notify(&mut tx, json!({"c": running})).await?;
+            }
             let parked: Vec<(String, String)> = sqlx::query_as("UPDATE commands SET status='cancelled' WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status='parked' RETURNING command_id,turn_id")
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(id).fetch_all(&mut *tx).await.map_err(db)?;
             for (command, turn) in parked {
@@ -712,8 +717,7 @@ impl AgentStore {
                 event(&mut tx, &mut out, s, id, json!({"type":"run.finished","turnId":turn,"runId":command,"status":"cancelled","usage":{}})).await?;
             }
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(running)
     }
     /// Cancels all queued and parked commands for this session, returning their command IDs.
@@ -731,8 +735,7 @@ impl AgentStore {
             event(&mut tx, &mut out, s, id, json!({"type":"message.end","turnId":turn,"messageId":command,"text":"","stopReason":"aborted","utf16Length":0})).await?;
             event(&mut tx, &mut out, s, id, json!({"type":"run.finished","turnId":turn,"runId":command,"status":"cancelled","usage":{}})).await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(queued.into_iter().map(|(c, _)| c).collect())
     }
     /// Unparks parked commands for this session, setting status back to queued.
@@ -770,8 +773,7 @@ impl AgentStore {
             event(&mut tx, &mut out, s, id, json!({"type":"run.finished","turnId":turn_id,"runId":cmd_id,"status":"completed","usage":{}})).await?;
             messages.push(msg);
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(messages)
     }
     /// The model-visible transcript of the last eight commands, oldest first.
@@ -884,8 +886,7 @@ impl AgentStore {
                 .map_err(db)?;
         }
         event(&mut tx, &mut out, s, session_id, end).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(placed)
     }
     /// Commits one event of a session that no command owns, such as a compaction starting.
@@ -901,8 +902,7 @@ impl AgentStore {
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         event(&mut tx, &mut out, s, session_id, payload).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
     /// The trace of the skill flow a session last ran.
@@ -929,8 +929,7 @@ impl AgentStore {
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         write_flow(&mut tx, &mut out, s, session_id, trace).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
     /// Changes a session's flow trace if it is still running. Parallel tool calls each do this, so
@@ -973,8 +972,7 @@ impl AgentStore {
         };
         if let Some(trace) = change(decode(&current)?) {
             write_flow(&mut tx, &mut out, s, session_id, trace).await?;
-            tx.commit().await.map_err(db)?;
-            self.publish(out);
+            self.commit(tx, out).await?;
         }
         Ok(())
     }
@@ -1067,8 +1065,7 @@ impl AgentStore {
                 json!({"type":"error","turnId":w.turn_id,"code":"parked","message":error}),
             )
             .await?;
-            tx.commit().await.map_err(db)?;
-            self.publish(out);
+            self.commit(tx, out).await?;
             return Ok(None);
         }
         sqlx::query(
@@ -1091,8 +1088,7 @@ impl AgentStore {
         if w.reply.is_none() {
             event(&mut tx, &mut out,&w.scope,&w.session_id,json!({"type":"run.started","turnId":w.turn_id,"runId":w.command_id,"generationId":format!("{}:{}",w.command_id,w.attempt)})).await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Some(w))
     }
     async fn current(
@@ -1137,8 +1133,7 @@ impl AgentStore {
         if let Some(payload) = op.event {
             event(&mut tx, &mut out, &w.scope, &w.session_id, payload).await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(Prepared::Run)
     }
     /// Records a step's result, and counts as progress: the command's restart count starts again.
@@ -1195,8 +1190,7 @@ impl AgentStore {
         if let Some(payload) = payload {
             event(&mut tx, &mut out, &w.scope, &w.session_id, payload).await?;
         }
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
     pub async fn finish(&self, w: &Work, mut completion: Completion) -> StoreResult<()> {
@@ -1276,8 +1270,7 @@ impl AgentStore {
         sqlx::query("UPDATE commands SET status=$1,error=$2 WHERE tenant_id=$3 AND agent_id=$4 AND session_id=$5 AND command_id=$6 AND attempt=$7")
             .bind(&completion.status).bind(&completion.error).bind(&w.scope.tenant_id).bind(&w.scope.agent_id).bind(&w.session_id).bind(&w.command_id).bind(w.attempt)
             .execute(&mut *tx).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
 
@@ -1363,8 +1356,7 @@ impl AgentStore {
             }),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
 
@@ -1401,8 +1393,7 @@ impl AgentStore {
             }),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
 
@@ -1461,8 +1452,7 @@ impl AgentStore {
             }),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(())
     }
 
@@ -1588,8 +1578,7 @@ impl AgentStore {
             updated_skills: None,
         };
         let result = tx_activate_tools(&mut tx, &mut out, s, session_id, plan).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(result)
     }
 
@@ -1613,8 +1602,7 @@ impl AgentStore {
             updated_skills: None,
         };
         let result = tx_activate_tools(&mut tx, &mut out, s, session_id, plan).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(result)
     }
 
@@ -1673,8 +1661,7 @@ impl AgentStore {
             updated_skills: Some(skills),
         };
         let result = tx_activate_tools(&mut tx, &mut out, s, session_id, plan).await?;
-        tx.commit().await.map_err(db)?;
-        self.publish(out);
+        self.commit(tx, out).await?;
         Ok(result)
     }
 }
