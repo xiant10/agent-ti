@@ -14,8 +14,8 @@ use std::{
 
 mod sessions;
 pub use sessions::{
-    ArchiveHold, ArchivedHeader, Ended, OutboxMessage, OutboxRow, Pruned, SessionUsage, Settled,
-    Summary, TaskMessage, TaskRow, UnattendedBudget,
+    ArchiveHold, ArchivedHeader, Ended, GRACE_MS, LEASE_MS, OutboxMessage, OutboxRow, Pruned,
+    SessionUsage, Settled, Summary, TaskMessage, TaskRow, UnattendedBudget,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +117,8 @@ pub enum StoreError {
     Invalid,
     /// The file belongs to another agent.
     WrongAgent(String),
+    /// Another live process already runs as this replica on the shared store.
+    ReplicaInUse,
 }
 #[derive(Clone, Debug)]
 pub struct TranscriptEntry {
@@ -311,6 +313,8 @@ pub struct AgentStore {
     readers: AnyPool,
     dialect: Dialect,
     begin: String,
+    /// This process as a replica: its name, and its incarnation (`register`).
+    replica: std::sync::OnceLock<(String, String)>,
     listener: std::sync::OnceLock<CommitListener>,
     agent: String,
     limits: StoreLimits,
@@ -381,6 +385,7 @@ impl AgentStore {
             readers,
             dialect: Dialect::Sqlite,
             begin: begin_statement(Dialect::Sqlite, ""),
+            replica: std::sync::OnceLock::new(),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
@@ -429,6 +434,7 @@ impl AgentStore {
             pool,
             dialect: Dialect::Postgres,
             begin: begin_statement(Dialect::Postgres, schema),
+            replica: std::sync::OnceLock::new(),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
@@ -526,6 +532,14 @@ pub mod testing {
         }
     }
     impl AgentStore {
+        /// Makes this replica's heartbeat `ms` older, as if it had stopped renewing.
+        pub async fn age_lease(&self, ms: i64) {
+            sqlx::query("UPDATE replicas SET heartbeat_at=heartbeat_at-$1")
+                .bind(ms)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
         /// Each table's columns, sorted, from the database's own catalog.
         pub async fn columns(&self) -> BTreeMap<String, Vec<String>> {
             let sql = match self.dialect {

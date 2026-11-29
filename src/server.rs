@@ -1838,6 +1838,17 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
         );
     }
     for agent in &loaded {
+        agent
+            .store
+            .register(&agent.instance_id)
+            .await
+            .map_err(|e| match e {
+                StoreError::ReplicaInUse => format!(
+                    "{}: another live process already runs as replica {:?} on this store; give each replica its own instanceId",
+                    agent.name, agent.instance_id
+                ),
+                e => format!("{}: registering the replica: {e:?}", agent.name),
+            })?;
         let n = agent
             .store
             .recover()
@@ -1889,6 +1900,9 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
         if agent.archive.is_some() {
             tokio::spawn(crate::archive::run(host.clone(), agent.clone()));
         }
+        if agent.store.dialect() == agent_ti_store::Dialect::Postgres {
+            tokio::spawn(worker::keep_lease(host.clone(), agent.clone()));
+        }
     }
     let scheduler = tokio::spawn(worker::schedule(host.clone()));
     let sweeper = host.clone();
@@ -1928,6 +1942,8 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
     host.scheduler.wake();
     scheduler.await?;
     for agent in host.agents.values() {
+        // Every run has ended or been cut off: another replica may take what's left at once.
+        agent.store.deregister().await;
         for plugin in agent.plugins.iter().rev() {
             let _ = plugin.dispose().await;
         }

@@ -36,6 +36,13 @@ struct Running {
     session_tools: HashMap<(String, String, String), usize>,
     /// Background children's runs per user (`maxBackgroundRunsPerUser`).
     background: HashMap<(String, String, String), usize>,
+    /// Each running command's agent, so one agent's runs can be stopped alone.
+    agents: HashMap<String, String>,
+    /// Runs stopped because this replica's lease may have lapsed: another replica continues
+    /// them, so they end without writing anything.
+    abandoned: std::collections::HashSet<String>,
+    /// Agents whose lease lapsed: nothing new starts until a heartbeat gets through again.
+    fenced: std::collections::HashSet<String>,
 }
 /// How a command counts against run limits: a foreground child's holds none (its parent's run
 /// does); a background child's counts toward process capacity and its owner's background runs.
@@ -92,8 +99,39 @@ impl Scheduler {
             }
         }
     }
+    /// Stops every run of `agent` without a terminal write, and starts none until
+    /// [`unfence`](Self::unfence). Returns how many were stopped.
+    pub fn fence(&self, agent: &str) -> usize {
+        let mut r = self.running.lock().unwrap();
+        r.fenced.insert(agent.to_owned());
+        let commands: Vec<String> = r
+            .agents
+            .iter()
+            .filter(|(_, a)| a.as_str() == agent)
+            .map(|(c, _)| c.clone())
+            .collect();
+        for command in &commands {
+            r.abandoned.insert(command.clone());
+            if let Some(token) = r.tokens.get(command) {
+                token.cancel();
+            }
+        }
+        commands.len()
+    }
+    pub fn unfence(&self, agent: &str) {
+        self.running.lock().unwrap().fenced.remove(agent);
+        self.wake();
+    }
+    fn is_fenced(&self, agent: &str) -> bool {
+        self.running.lock().unwrap().fenced.contains(agent)
+    }
+    fn is_abandoned(&self, command: &str) -> bool {
+        self.running.lock().unwrap().abandoned.contains(command)
+    }
     fn release(&self, agent: &str, w: &Work) {
         let mut r = self.running.lock().unwrap();
+        r.agents.remove(&w.command_id);
+        r.abandoned.remove(&w.command_id);
         let user = (
             agent.to_owned(),
             w.scope.tenant_id.clone(),
@@ -1465,6 +1503,11 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
         &[("agent", &agent.name)],
         run_started.elapsed(),
     );
+    if host.scheduler.is_abandoned(&work.command_id) {
+        tracing::warn!(agent = %agent.name, session_id = %work.session_id, "run stopped: this replica's lease may have lapsed, so another continues it");
+        host.scheduler.release(&agent.name, &work);
+        return;
+    }
     match agent.store.finish(&work, completion).await {
         Ok(()) => {
             let answered_by = work.reply.as_ref().map_or("model", |r| r.source.as_str());
@@ -1509,7 +1552,8 @@ pub async fn schedule(host: Arc<Host>) {
         let full = host.scheduler.running.lock().unwrap().total >= limits.max_concurrent_runs;
         {
             for agent in host.agents.values() {
-                if !agent.accepting.load(Ordering::SeqCst) {
+                if !agent.accepting.load(Ordering::SeqCst) || host.scheduler.is_fenced(&agent.name)
+                {
                     continue;
                 }
                 let candidates = match agent.store.runnable(256).await {
@@ -1594,6 +1638,7 @@ pub async fn schedule(host: Arc<Host>) {
             let tick = r.tick;
             r.served.insert(work.scope.tenant_id.clone(), tick);
             r.tokens.insert(work.command_id.clone(), token.clone());
+            r.agents.insert(work.command_id.clone(), agent.name.clone());
         }
         tasks.spawn(process(host.clone(), agent, work, token));
     }
@@ -1605,6 +1650,62 @@ pub async fn schedule(host: Arc<Host>) {
     {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+    }
+}
+
+/// How often a replica on a shared store renews its lease and looks for lapsed ones.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+/// A replica that hasn't renewed for this long stops its runs, well before the lease (15 s) lets
+/// another replica take them over, so two never run one session's work.
+const FENCE_AFTER: Duration = Duration::from_secs(10);
+
+/// Keeps one agent's lease on a shared store: renews it, stops this replica's runs when it can't,
+/// and puts lapsed replicas' runs back on the queue for whichever replica claims them next.
+pub async fn keep_lease(host: Arc<Host>, agent: Arc<Agent>) {
+    let mut renewed = Instant::now();
+    let mut fenced = false;
+    let mut tick = tokio::time::interval(HEARTBEAT);
+    while host.accepting.load(Ordering::SeqCst) {
+        tick.tick().await;
+        match agent.store.heartbeat().await {
+            Ok(true) => {
+                renewed = Instant::now();
+                if fenced {
+                    match agent.store.requeue_mine().await {
+                        Ok(n) => {
+                            tracing::info!(agent = %agent.name, commands = n, "lease renewed; this replica's stopped runs are queued again");
+                            fenced = false;
+                            host.scheduler.unfence(&agent.name);
+                        }
+                        Err(e) => {
+                            tracing::warn!(agent = %agent.name, error = ?e, "requeue after a lapsed lease failed")
+                        }
+                    }
+                }
+            }
+            Ok(false) => {
+                tracing::error!(agent = %agent.name, "another process took this replica's name on the shared store; stopping its runs");
+                host.scheduler.fence(&agent.name);
+                fenced = true;
+                agent.accepting.store(false, Ordering::SeqCst);
+            }
+            Err(e) => tracing::warn!(agent = %agent.name, error = ?e, "lease heartbeat failed"),
+        }
+        if !fenced && renewed.elapsed() >= FENCE_AFTER {
+            let n = host.scheduler.fence(&agent.name);
+            fenced = true;
+            tracing::error!(agent = %agent.name, runs = n, "lease not renewed in time; stopped this replica's runs for another to continue");
+        }
+        match agent.store.requeue_expired().await {
+            Ok(n) if n > 0 => {
+                tracing::info!(agent = %agent.name, commands = n, "taking over runs of a replica whose lease lapsed");
+                host.scheduler.wake();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(agent = %agent.name, error = ?e, "looking for lapsed leases failed")
+            }
+        }
     }
 }
 

@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, HashSet};
 use tokio::sync::SemaphorePermit;
 
 mod archive;
+mod leases;
 mod maintenance;
 pub use archive::{ArchiveHold, ArchivedHeader, OutboxMessage, OutboxRow};
+pub use leases::{GRACE_MS, LEASE_MS};
 pub use maintenance::Pruned;
 
 type Committed = Vec<(String, DurableEvent)>;
@@ -627,11 +629,13 @@ impl AgentStore {
             Some("reject") => "reject",
             _ => "queue",
         };
-        let ordinal: i64 = sqlx::query_scalar("INSERT INTO commands(tenant_id,agent_id,session_id,command_id,turn_id,request_key,fingerprint,input,traceparent,reply,source,status,when_busy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ordinal")
+        let ordinal: i64 = sqlx::query_scalar("INSERT INTO commands(tenant_id,agent_id,session_id,command_id,turn_id,request_key,fingerprint,input,traceparent,reply,source,status,when_busy,admitted_by,admitted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING ordinal")
             .bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id).bind(&command).bind(&r.turn_id).bind(&r.request_key).bind(&r.fingerprint)
             .bind(&r.input).bind(&r.traceparent).bind(r.reply.as_ref().map(|p| &p.text)).bind(r.reply.as_ref().map(|p| &p.source))
             .bind(if placed { "completed" } else { "queued" })
             .bind(when_busy)
+            .bind(self.replica_name())
+            .bind(now_ms())
             .fetch_one(&mut *tx).await.map_err(db)?;
         event(&mut tx, &mut out,&r.scope,&r.session_id,json!({"type":"submission","submissionId":ordinal,"turnId":r.turn_id,"status":"accepted"})).await?;
         if let (true, Some(reply)) = (placed, &r.reply) {
@@ -975,7 +979,12 @@ impl AgentStore {
         Ok(())
     }
     /// At startup: commands a crash cut off run again, each counting one restart without progress.
+    /// On a shared store, only the runs this replica's last process had; others' come back through
+    /// [`requeue_expired`](Self::requeue_expired) once their leases lapse.
     pub async fn recover(&self) -> StoreResult<u64> {
+        if self.dialect == Dialect::Postgres {
+            return self.requeue_mine().await;
+        }
         // Exclusive file ownership ensures no old process can commit after this.
         let n = sqlx::query(
             "UPDATE commands SET status='queued',stalls=stalls+1 WHERE status='running'",
@@ -986,8 +995,8 @@ impl AgentStore {
         Ok(n.rows_affected())
     }
     pub async fn runnable(&self, limit: u32) -> StoreResult<Vec<Candidate>> {
-        let rows = sqlx::query(&format!("SELECT c.tenant_id,s.owner_user_id,c.command_id,c.ordinal,CASE WHEN s.parent IS NOT NULL THEN 1 ELSE 0 END,CASE WHEN json_extract(s.child,'$.task') IS NOT NULL THEN 1 ELSE 0 END FROM commands c JOIN sessions s USING(tenant_id,agent_id,session_id) WHERE c.status='queued' AND NOT EXISTS(SELECT 1 FROM commands prior WHERE prior.tenant_id=c.tenant_id AND prior.agent_id=c.agent_id AND prior.session_id=c.session_id AND prior.ordinal<c.ordinal AND prior.status IN {PENDING}) ORDER BY c.ordinal LIMIT $1"))
-            .bind(i64::from(limit)).fetch_all(&self.readers).await.map_err(db)?;
+        let rows = sqlx::query(&format!("SELECT c.tenant_id,s.owner_user_id,c.command_id,c.ordinal,CASE WHEN s.parent IS NOT NULL THEN 1 ELSE 0 END,CASE WHEN json_extract(s.child,'$.task') IS NOT NULL THEN 1 ELSE 0 END FROM commands c JOIN sessions s USING(tenant_id,agent_id,session_id) WHERE c.status='queued' AND NOT EXISTS(SELECT 1 FROM commands prior WHERE prior.tenant_id=c.tenant_id AND prior.agent_id=c.agent_id AND prior.session_id=c.session_id AND prior.ordinal<c.ordinal AND prior.status IN {PENDING}) AND (c.admitted_by IS NULL OR c.admitted_by=$2 OR c.admitted_at<$3) ORDER BY c.ordinal LIMIT $1"))
+            .bind(i64::from(limit)).bind(self.replica_name()).bind(now_ms() - GRACE_MS).fetch_all(&self.readers).await.map_err(db)?;
         Ok(rows
             .iter()
             .map(|r| Candidate {
@@ -1062,11 +1071,14 @@ impl AgentStore {
             self.publish(out);
             return Ok(None);
         }
-        sqlx::query("UPDATE commands SET status='running',attempt=attempt+1 WHERE command_id=$1")
-            .bind(command_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(
+            "UPDATE commands SET status='running',attempt=attempt+1,runner=$2 WHERE command_id=$1",
+        )
+        .bind(command_id)
+        .bind(self.replica_name())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         message(
             &mut tx,
             &w.scope,

@@ -1,0 +1,196 @@
+//! Replicas sharing one Postgres store: leases, takeover and fencing, at the store
+//! (`sessions/shared-store` in the workspace's add-ti-shared-store). Skipped without
+//! TEST_DATABASE_URL, except under CI.
+use agent_ti_core::Message;
+use agent_ti_store::*;
+use serde_json::json;
+
+fn scope() -> UserScope {
+    UserScope {
+        tenant_id: "a".into(),
+        agent_id: "ti".into(),
+        user_id: "alice".into(),
+    }
+}
+fn limits() -> StoreLimits {
+    StoreLimits {
+        max_sessions_per_tenant: 100,
+        max_sessions_per_user: 100,
+        max_queued_per_tenant: 100,
+        max_queued_per_session: 10,
+        max_input_bytes: 1024,
+        restart_limit: 5,
+    }
+}
+fn create(id: &str) -> CreateSession {
+    CreateSession {
+        scope: scope(),
+        session_id: id.into(),
+        request_key: id.into(),
+        profile: "chat".into(),
+        config_version: "test".into(),
+        origin: json!({"trigger":"user"}),
+        metadata: json!({}),
+        child: None,
+    }
+}
+fn submit(id: &str, key: &str) -> Submit {
+    Submit {
+        scope: scope(),
+        session_id: id.into(),
+        request_key: key.into(),
+        fingerprint: digest(&json!(key)),
+        input: key.into(),
+        turn_id: key.into(),
+        traceparent: None,
+        reply: None,
+        when_busy: None,
+    }
+}
+fn done(text: &str) -> Completion {
+    Completion {
+        status: "completed".into(),
+        messages: vec![Message::text("assistant", text)],
+        error: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        message_id: None,
+        partial: None,
+    }
+}
+fn unsafe_call() -> Operation {
+    Operation {
+        id: "tool:1".into(),
+        kind: "tool".into(),
+        input: json!({"name": "send_email"}),
+        unsafe_effect: true,
+        event: None,
+    }
+}
+
+/// Two replicas, r0 and r1, on one fresh schema.
+async fn pair() -> Option<(String, String, AgentStore, AgentStore)> {
+    let url = testing::postgres_url()?;
+    let agent = testing::fresh_agent();
+    let a = AgentStore::open_postgres(&url, &agent, limits())
+        .await
+        .unwrap();
+    let b = AgentStore::open_postgres(&url, &agent, limits())
+        .await
+        .unwrap();
+    a.register("r0").await.unwrap();
+    b.register("r1").await.unwrap();
+    Some((url, agent, a, b))
+}
+
+async fn claim_next(store: &AgentStore) -> Option<Work> {
+    let next = store.runnable(10).await.unwrap().into_iter().next()?;
+    store.claim(&next.command_id).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_is_taken_over_and_the_stale_runner_is_fenced() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    let id = "ti.r0.1";
+    a.create(create(id)).await.unwrap();
+    a.admit(submit(id, "first")).await.unwrap();
+    let on_a = claim_next(&a).await.expect("r0 runs what it admitted");
+    assert_eq!(
+        a.prepare(&on_a, unsafe_call()).await.unwrap(),
+        Prepared::Run
+    );
+
+    // r0 stops renewing. Until its lease lapses, r1 leaves its run alone.
+    assert_eq!(b.requeue_expired().await.unwrap(), 0);
+    a.age_lease(LEASE_MS + 1_000).await;
+    assert_eq!(b.requeue_expired().await.unwrap(), 1);
+    let on_b = claim_next(&b).await.expect("r1 takes the run over");
+    assert_eq!(on_b.command_id, on_a.command_id);
+    assert!(on_b.attempt > on_a.attempt);
+    // The unsafe call r0 prepared has no result, so r1 doesn't make it again.
+    assert_eq!(
+        b.prepare(&on_b, unsafe_call()).await.unwrap(),
+        Prepared::Interrupted
+    );
+
+    // r0 comes back: every write of its run is refused.
+    assert_eq!(
+        a.record(&on_a, "tool:1", json!({"sent": true}), None).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        a.finish(&on_a, done("from r0")).await,
+        Err(StoreError::Conflict)
+    );
+    b.finish(&on_b, done("from r1")).await.unwrap();
+
+    let page = b.transcript(&scope(), id, i64::MAX, 100).await.unwrap();
+    let said: Vec<&str> = page
+        .entries
+        .iter()
+        .map(|e| e.message.content.as_str())
+        .collect();
+    assert_eq!(said, ["first", "from r1"]);
+    a.close().await;
+    b.close().await;
+    testing::drop_schema(&url, &agent).await;
+}
+
+#[tokio::test]
+async fn a_replica_runs_what_it_admitted_first_and_others_after_a_grace() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    let id = "ti.r0.2";
+    a.create(create(id)).await.unwrap();
+    a.admit(submit(id, "hello")).await.unwrap();
+    assert!(
+        b.runnable(10).await.unwrap().is_empty(),
+        "r1 waits for r0, which its client streams from"
+    );
+    assert_eq!(a.runnable(10).await.unwrap().len(), 1);
+    a.close().await;
+    b.close().await;
+    testing::drop_schema(&url, &agent).await;
+}
+
+#[tokio::test]
+async fn one_live_process_per_replica_name() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    let c = AgentStore::open_postgres(&url, &agent, limits())
+        .await
+        .unwrap();
+    assert_eq!(c.register("r0").await, Err(StoreError::ReplicaInUse));
+    // A clean shutdown gives the name up at once.
+    a.deregister().await;
+    c.register("r0").await.unwrap();
+    assert!(c.heartbeat().await.unwrap());
+    // The old process finds its name taken.
+    assert!(!a.heartbeat().await.unwrap());
+    for store in [a, b, c] {
+        store.close().await;
+    }
+    testing::drop_schema(&url, &agent).await;
+}
+
+#[tokio::test]
+async fn a_restart_queues_only_its_own_runs_again() {
+    let Some((url, agent, a, b)) = pair().await else {
+        return;
+    };
+    for (id, store) in [("ti.r0.3", &a), ("ti.r1.4", &b)] {
+        store.create(create(id)).await.unwrap();
+        store.admit(submit(id, id)).await.unwrap();
+        claim_next(store).await.unwrap();
+    }
+    // r0's process restarts: its run goes back on the queue; r1's keeps running.
+    assert_eq!(a.recover().await.unwrap(), 1);
+    assert_eq!(b.requeue_expired().await.unwrap(), 0);
+    a.close().await;
+    b.close().await;
+    testing::drop_schema(&url, &agent).await;
+}
