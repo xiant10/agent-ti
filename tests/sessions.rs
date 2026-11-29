@@ -412,6 +412,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         tool_call_id: None,
         is_error: false,
         source: None,
+        thinking: vec![],
     };
     let tool_msg = agent_ti_core::Message {
         role: "tool".into(),
@@ -420,6 +421,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         tool_call_id: Some("call_abc123".into()),
         is_error: false,
         source: None,
+        thinking: vec![],
     };
     store
         .finish(&work, done(vec![assistant_msg, tool_msg]))
@@ -731,4 +733,63 @@ async fn a_note_waits_for_a_boundary_so_it_never_follows_a_runs_input() {
         history[note + 1..].iter().any(|m| m.content == "hello"),
         "{history:?}"
     );
+}
+// A Messages reply's signed thinking is journaled with the model step, so a turn resumed after a
+// restart sends it back unchanged.
+#[tokio::test]
+async fn a_replys_thinking_survives_a_restart() {
+    use agent_ti_core::{Message, ModelReply, ThinkingBlock, ToolCall};
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("assistant.sqlite")).await;
+    let a = scope("a", "alice");
+    let id = "assistant.r0.think";
+    store.create(create(a.clone(), id, "create")).await.unwrap();
+    store.admit(submit(a.clone(), id, "run")).await.unwrap();
+    let old = claim_next(&store).await.unwrap();
+    let model = Operation {
+        id: "model:1".into(),
+        kind: "model".into(),
+        input: json!({"messages": []}),
+        unsafe_effect: false,
+        event: None,
+    };
+    assert_eq!(
+        store.prepare(&old, model.clone()).await.unwrap(),
+        Prepared::Run
+    );
+    let reply = ModelReply {
+        message: Message {
+            thinking: vec![ThinkingBlock::Thinking {
+                text: "check the weather".into(),
+                signature: "sig-turn".into(),
+            }],
+            tool_calls: vec![ToolCall {
+                id: "toolu_9".into(),
+                name: "weather".into(),
+                arguments: json!({"city": "Paris"}),
+            }],
+            ..Message::text("assistant", "")
+        },
+        input_tokens: 150,
+        output_tokens: 20,
+    };
+    store
+        .record_spent(
+            &old,
+            "model:1",
+            serde_json::to_value(&reply).unwrap(),
+            None,
+            (150, 20),
+        )
+        .await
+        .unwrap();
+    // The process dies here, before the tool ran.
+    assert_eq!(store.recover().await.unwrap(), 1);
+    let resumed = claim_next(&store).await.unwrap();
+    let Prepared::Recorded(value) = store.prepare(&resumed, model).await.unwrap() else {
+        panic!("the model step should be recorded");
+    };
+    let kept: ModelReply = serde_json::from_value(value).unwrap();
+    assert_eq!(kept.message, reply.message);
+    store.close().await;
 }

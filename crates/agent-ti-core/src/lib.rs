@@ -54,6 +54,18 @@ pub struct Message {
     /// The plugin that wrote this message without the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// An assistant reply's thinking blocks from Anthropic's Messages API, signed, kept so the
+    /// same turn's later rounds can send them back unchanged as Claude requires with tool use.
+    /// Never sent over Chat Completions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking: Vec<ThinkingBlock>,
+}
+/// One thinking block of a Messages reply: its text and signature, or a redacted block's data.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum ThinkingBlock {
+    Thinking { text: String, signature: String },
+    Redacted { redacted: String },
 }
 impl Message {
     pub fn text(role: &str, content: impl Into<String>) -> Self {
@@ -64,6 +76,7 @@ impl Message {
             tool_call_id: None,
             is_error: false,
             source: None,
+            thinking: vec![],
         }
     }
     pub fn tool(call_id: &str, outcome: ToolOutcome) -> Self {
@@ -81,6 +94,7 @@ impl Message {
             tool_call_id: None,
             is_error: false,
             source: Some(source.into()),
+            thinking: vec![],
         }
     }
 }
@@ -420,4 +434,34 @@ pub async fn execute_with_hooks(
         }
     }
     Err(ExecutionError::ToolRoundLimit)
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+
+    // A journal written before thinking was kept still loads, and a reply's thinking round-trips.
+    #[test]
+    fn thinking_blocks_are_optional_and_round_trip() {
+        let old: Message =
+            serde_json::from_str(r#"{"role":"assistant","content":"hi","tool_calls":[{"id":"c","name":"t","arguments":{}}]}"#)
+                .unwrap();
+        assert!(old.thinking.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("thinking"));
+
+        let reply = Message {
+            thinking: vec![
+                ThinkingBlock::Thinking {
+                    text: "look".into(),
+                    signature: "sig".into(),
+                },
+                ThinkingBlock::Redacted {
+                    redacted: "opaque".into(),
+                },
+            ],
+            ..Message::text("assistant", "")
+        };
+        let stored = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), reply);
+    }
 }

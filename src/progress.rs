@@ -297,6 +297,7 @@ impl Ack {
             timeout: Duration::from_millis(self.settings.timeout_ms),
             run_token: run_token.as_deref(),
             retry: &NO_RETRY,
+            cache_retention: self.agent.config.durable.cache_retention.as_deref(),
         };
         adapters::model(&self.host.client, call, &self.work, request, &mut Discard).await
     }

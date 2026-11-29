@@ -589,3 +589,27 @@ fn acknowledgements_are_set_for_the_agent_and_changed_per_profile() {
         assert!(error.contains(field), "{error}");
     }
 }
+
+#[test]
+fn a_model_entry_chooses_its_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |api: &str| {
+        let file = MINIMAL.replace(
+            "\"baseUrl\": \"http://ai-gateway-llm:7200/v1\"",
+            &format!("\"baseUrl\": \"http://ai-gateway-llm:7200/v1\", \"api\": \"{api}\""),
+        );
+        write(dir.path(), &[("ti/agent.json", &file), ("ti/base.md", "x")]);
+        let snapshot = FileSource::snapshot(&dir.path().join("ti/agent.json")).unwrap();
+        load_agent(&snapshot, &env(&[]))
+    };
+    let loaded = load("anthropic-messages").unwrap();
+    assert_eq!(loaded.models["chat"].api, Api::AnthropicMessages);
+    assert_eq!(
+        load("chat-completions").unwrap().models["chat"].api,
+        Api::ChatCompletions
+    );
+    for (api, says) in [("messages", "models.chat.api"), ("responses", "not ported")] {
+        let error = load(api).unwrap_err().to_string();
+        assert!(error.contains(says), "{api}: {error}");
+    }
+}

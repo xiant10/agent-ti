@@ -61,6 +61,7 @@ async fn run(
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let config = ModelConfig {
+        api: Default::default(),
         model_id: "test".into(),
         base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
         api_key_env: None,
@@ -81,6 +82,7 @@ async fn run(
         timeout: Duration::from_secs(5),
         run_token: None,
         retry: &retry,
+        cache_retention: None,
     };
     let work = Work {
         scope: UserScope {

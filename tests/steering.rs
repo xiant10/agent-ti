@@ -171,6 +171,7 @@ async fn places_a_steer_after_the_current_tool_round() {
                 tool_call_id: None,
                 is_error: false,
                 source: None,
+                thinking: vec![],
             },
             input_tokens: 10,
             output_tokens: 5,

@@ -307,6 +307,7 @@ async fn summarize(
         timeout: Duration::from_millis(agent.config.durable.stream_timeout_ms),
         run_token: run_token.as_deref(),
         retry: &agent.config.durable.retry,
+        cache_retention: agent.config.durable.cache_retention.as_deref(),
     };
     let reply = adapters::model(client, call, work, request, &mut Silent)
         .await

@@ -321,6 +321,7 @@ impl ModelPort for Journal {
                 timeout: Duration::from_millis(self.agent.config.durable.stream_timeout_ms),
                 run_token: run_token.as_deref(),
                 retry: &self.agent.config.durable.retry,
+                cache_retention: self.agent.config.durable.cache_retention.as_deref(),
             };
             let mut live = LiveText {
                 journal: self,
