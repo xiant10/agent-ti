@@ -481,11 +481,13 @@ impl Greeting<'_> {
             user.push_str("\n</context_data>\n");
         }
         user.push_str("Write the greeting now.");
+        let (max_output_tokens, thinking_level) =
+            crate::messages_wire::short_call(config.api, MAX_OUTPUT_TOKENS);
         let request = ModelRequest {
             model: settings.model.clone(),
             messages: vec![Message::text("system", system), Message::text("user", user)],
             tools: vec![],
-            max_output_tokens: MAX_OUTPUT_TOKENS,
+            max_output_tokens,
             answer_only: false,
         };
         let work = self.work();
@@ -501,7 +503,7 @@ impl Greeting<'_> {
         let call = adapters::ModelCall {
             config,
             agent: &agent.name,
-            thinking_level: "off",
+            thinking_level,
             timeout: limit + FINISH_WITHIN,
             run_token: run_token.as_deref(),
             retry: &NO_RETRY,
