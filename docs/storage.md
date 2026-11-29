@@ -34,7 +34,7 @@ All keyed by `(tenant_id, agent_id, session_id, …)`, with composite foreign ke
 | `create_keys` | Idempotent `session.create`: request key, fingerprint, session |
 | `commands` | Each accepted input: request key and fingerprint, turn ID, input, status (`queued`, `running`, `completed`, `failed`, `cancelled`, `parked`), cancel flag, attempt, admission order |
 | `steps` | Each model call, tool call or hook decision of a command: operation ID, kind, input digest, whether it is an unsafe effect, recorded result |
-| `messages` | The transcript: ordered model-visible messages per command |
+| `messages` | The transcript: ordered model-visible messages per command. An assistant reply from an `anthropic-messages` model also keeps its thinking blocks (text and signature), under the session's own retention, because Claude needs them back within a turn; they reach no client beyond the thinking events it already got |
 | `tasks` | agent-pi's `app.tasks`: a session's background tasks, their status, child, pending inputs, deadlines' clocks and last report |
 | `task_messages` | Inputs to a task's child and reports to its parent, each with the request key that dedupes its submission, and how far the supervisor has moved it |
 | `compactions` | pi-durable's compaction entries: a summary of a session's messages before `head`, the first message kept. Model requests start from the newest; messages stay |

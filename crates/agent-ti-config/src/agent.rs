@@ -95,8 +95,18 @@ pub struct TenantSkillContent {
     #[serde(default)]
     pub files: Option<BTreeMap<String, String>>,
 }
+/// The API a gateway entry is called with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Api {
+    /// `POST {baseUrl}/chat/completions`.
+    #[default]
+    ChatCompletions,
+    /// `POST {baseUrl}/messages`, Anthropic's Messages API, as ai-gateway serves it.
+    AnthropicMessages,
+}
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub api: Api,
     pub model_id: String,
     pub base_url: String,
     pub api_key_env: Option<String>,
@@ -1204,18 +1214,24 @@ fn model(r: &Reader, value: &Value, at: &str) -> Result<ModelConfig> {
             "is not ported yet: agent-ti calls openai-compatible endpoints only",
         );
     }
-    if r.one_of(
-        m.get("api"),
-        &format!("{at}.api"),
-        &["responses", "chat-completions"],
-        Some("chat-completions"),
-    )? != "chat-completions"
-    {
-        return r.fail(
+    let api = match r
+        .one_of(
+            m.get("api"),
             &format!("{at}.api"),
-            "is not ported yet: agent-ti speaks chat-completions only",
-        );
-    }
+            &["responses", "chat-completions", "anthropic-messages"],
+            Some("chat-completions"),
+        )?
+        .as_str()
+    {
+        "chat-completions" => Api::ChatCompletions,
+        "anthropic-messages" => Api::AnthropicMessages,
+        _ => {
+            return r.fail(
+                &format!("{at}.api"),
+                "is not ported yet: agent-ti speaks chat-completions and anthropic-messages",
+            );
+        }
+    };
     r.optional_string(m.get("providerId"), &format!("{at}.providerId"))?;
     let base_url = r.string(m.get("baseUrl"), &format!("{at}.baseUrl"))?;
     cluster_url(&base_url, r.source, &format!("{at}.baseUrl"))?;
@@ -1247,6 +1263,7 @@ fn model(r: &Reader, value: &Value, at: &str) -> Result<ModelConfig> {
         }
     };
     Ok(ModelConfig {
+        api,
         model_id: r.string(m.get("modelId"), &format!("{at}.modelId"))?,
         base_url,
         api_key_env: r.optional_string(m.get("apiKeyEnv"), &format!("{at}.apiKeyEnv"))?,

@@ -505,6 +505,7 @@ impl Greeting<'_> {
             timeout: limit + FINISH_WITHIN,
             run_token: run_token.as_deref(),
             retry: &NO_RETRY,
+            cache_retention: agent.config.durable.cache_retention.as_deref(),
         };
         let begun = Instant::now();
         let reply: Result<ModelReply, ExecutionError> = {

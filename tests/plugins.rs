@@ -398,6 +398,7 @@ impl SessionHistory for MockSessionHistory {
             tool_call_id: None,
             is_error: false,
             source: Some("greeter".into()),
+            thinking: vec![],
         });
         Box::pin(async { Ok(()) })
     }
@@ -672,6 +673,7 @@ async fn model_and_tool_hooks_pipeline() {
                 tool_call_id: None,
                 is_error: false,
                 source: None,
+                thinking: vec![],
             },
             input_tokens: 10,
             output_tokens: 5,

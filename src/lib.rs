@@ -14,6 +14,7 @@ pub mod flow;
 pub mod grants;
 pub mod greeting;
 pub mod maintenance;
+pub mod messages_wire;
 pub mod metrics;
 pub mod plugins;
 pub mod progress;

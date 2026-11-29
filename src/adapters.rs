@@ -1,5 +1,6 @@
-//! The OpenAI-compatible model adapter and the HTTP MCP client.
-use agent_ti_config::{McpAuth, McpServerConfig, ModelConfig};
+//! The model adapter, over Chat Completions or Anthropic's Messages API, and the HTTP MCP client.
+use crate::messages_wire;
+use agent_ti_config::{Api, McpAuth, McpServerConfig, ModelConfig};
 use agent_ti_core::*;
 use agent_ti_store::Work;
 use futures_util::StreamExt;
@@ -53,6 +54,8 @@ pub struct ModelCall<'a> {
     pub run_token: Option<&'a str>,
     /// `durable.retry`: how often, and how far apart, a failed request is tried again.
     pub retry: &'a agent_ti_config::Retry,
+    /// `durable.stream.cacheRetention`, the prompt-cache hint, which the Messages API sends.
+    pub cache_retention: Option<&'a str>,
 }
 /// Text and reasoning as they arrive, in batches.
 pub trait DeltaSink: Send {
@@ -120,25 +123,15 @@ pub async fn model(
     request: ModelRequest,
     sink: &mut dyn DeltaSink,
 ) -> Result<ModelReply, ExecutionError> {
-    let config = call.config;
-    let mut body = json!({"model":config.model_id,"messages":request.messages.iter().map(model_message).collect::<Vec<_>>(),"stream":true,"max_tokens":request.max_output_tokens});
-    if config.reasoning && call.thinking_level != "off" {
-        body["reasoning_effort"] = json!(match call.thinking_level {
-            "minimal" | "low" => "low",
-            "medium" => "medium",
-            _ => "high",
-        });
-    } else if config.model_id.to_lowercase().contains("qwen") {
-        body["enable_thinking"] = json!(false);
-    }
-    if !request.tools.is_empty() {
-        body["tools"] = Value::Array(
-            request.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect(),
-        );
-        if request.answer_only {
-            body["tool_choice"] = json!("none");
-        }
-    }
+    let body = match call.config.api {
+        Api::ChatCompletions => chat_body(&call, &request),
+        Api::AnthropicMessages => messages_wire::body(
+            &call.config.model_id,
+            &request,
+            call.thinking_level,
+            call.cache_retention,
+        ),
+    };
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -164,6 +157,71 @@ pub async fn model(
         tokio::time::sleep(delay).await;
     }
 }
+/// The Chat Completions request body.
+fn chat_body(call: &ModelCall<'_>, request: &ModelRequest) -> Value {
+    let config = call.config;
+    let mut body = json!({"model":config.model_id,"messages":request.messages.iter().map(model_message).collect::<Vec<_>>(),"stream":true,"max_tokens":request.max_output_tokens});
+    if config.reasoning && call.thinking_level != "off" {
+        body["reasoning_effort"] = json!(match call.thinking_level {
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            _ => "high",
+        });
+    } else if config.model_id.to_lowercase().contains("qwen") {
+        body["enable_thinking"] = json!(false);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = Value::Array(
+            request.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect(),
+        );
+        if request.answer_only {
+            body["tool_choice"] = json!("none");
+        }
+    }
+    body
+}
+/// An answer being read: Chat Completions chunks or Messages events.
+enum Wire {
+    Chat(Reply),
+    Messages(messages_wire::Reply),
+}
+impl Wire {
+    fn line(
+        &mut self,
+        line: &str,
+        text: &mut String,
+        thinking: &mut String,
+    ) -> Result<(), ExecutionError> {
+        match self {
+            Wire::Chat(r) => r.line(line, text, thinking),
+            Wire::Messages(r) => r.line(line, text, thinking),
+        }
+    }
+    fn finished(&self) -> bool {
+        match self {
+            Wire::Chat(r) => r.finished,
+            Wire::Messages(r) => r.finished,
+        }
+    }
+    /// A Messages stream's error event, as the attempt's failure.
+    fn failure(&mut self) -> Option<Failure> {
+        let Wire::Messages(r) = self else { return None };
+        let e = r.error.take()?;
+        Some(if context_overflow(&e.message) {
+            Failure::fatal(ExecutionError::ContextOverflow, "context overflow")
+        } else if e.transient {
+            Failure::transient(e.message)
+        } else {
+            Failure::fatal(ExecutionError::Unavailable, e.message)
+        })
+    }
+    fn finish(self) -> Result<ModelReply, ExecutionError> {
+        match self {
+            Wire::Chat(r) => r.finish(),
+            Wire::Messages(r) => r.finish(),
+        }
+    }
+}
 /// One try at a model request. `delivered` is set once any of its answer has gone to `sink`.
 async fn model_attempt(
     client: &reqwest::Client,
@@ -175,13 +233,17 @@ async fn model_attempt(
 ) -> Result<ModelReply, Failure> {
     let config = call.config;
     let invalid = |detail: &str| Failure::fatal(ExecutionError::InvalidResponse, detail);
+    let path = match config.api {
+        Api::ChatCompletions => "chat/completions",
+        Api::AnthropicMessages => "messages",
+    };
     let mut req = client
-        .post(format!(
-            "{}/chat/completions",
-            config.base_url.trim_end_matches('/')
-        ))
+        .post(format!("{}/{path}", config.base_url.trim_end_matches('/')))
         .timeout(call.timeout)
         .json(body);
+    if config.api == Api::AnthropicMessages {
+        req = req.header("anthropic-version", messages_wire::ANTHROPIC_VERSION);
+    }
     if let Some(env) = &config.api_key_env {
         let key = std::env::var(env)
             .map_err(|_| Failure::fatal(ExecutionError::Denied, format!("{env} is not set")))?;
@@ -235,7 +297,11 @@ async fn model_attempt(
         });
     }
     let mut stream = response.bytes_stream();
-    let mut reply = Reply::default();
+    let mut reply = match config.api {
+        Api::ChatCompletions => Wire::Chat(Reply::default()),
+        Api::AnthropicMessages => Wire::Messages(messages_wire::Reply::default()),
+    };
+    let mut json_answer = false;
     let mut buffer: Vec<u8> = Vec::new();
     let (mut text, mut thinking) = (String::new(), String::new());
     let mut read = 0;
@@ -270,8 +336,8 @@ async fn model_attempt(
         }
         buffer.extend_from_slice(&part);
         // A plain JSON answer is parsed whole at the end.
-        if reply.json || buffer.first().is_some_and(|b| *b == b'{') {
-            reply.json = true;
+        if json_answer || buffer.first().is_some_and(|b| *b == b'{') {
+            json_answer = true;
             continue;
         }
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
@@ -280,6 +346,9 @@ async fn model_attempt(
             reply
                 .line(line.trim_end(), &mut text, &mut thinking)
                 .map_err(|e| Failure::fatal(e, "unreadable stream event"))?;
+            if let Some(failure) = reply.failure() {
+                return Err(failure);
+            }
         }
         if tokio::time::Instant::now() >= last_flush + FLUSH_EVERY
             || text.len() + thinking.len() >= FLUSH_BYTES
@@ -287,7 +356,7 @@ async fn model_attempt(
             flush(&mut text, &mut thinking, &mut last_flush);
         }
     }
-    if reply.json {
+    if json_answer {
         return parse_model(&buffer).map_err(|e| Failure::fatal(e, "unreadable answer"));
     }
     let rest = std::str::from_utf8(&buffer)
@@ -297,7 +366,10 @@ async fn model_attempt(
         .line(rest.trim_end(), &mut text, &mut thinking)
         .map_err(|e| Failure::fatal(e, "unreadable stream event"))?;
     flush(&mut text, &mut thinking, &mut last_flush);
-    if !reply.finished {
+    if let Some(failure) = reply.failure() {
+        return Err(failure);
+    }
+    if !reply.finished() {
         return Err(Failure::transient("the stream ended before the answer did"));
     }
     reply
@@ -307,7 +379,6 @@ async fn model_attempt(
 /// A chat-completions answer assembled from its stream.
 #[derive(Default)]
 struct Reply {
-    json: bool,
     text: String,
     calls: BTreeMap<u64, (String, String, String)>,
     usage: (u64, u64),
@@ -398,12 +469,15 @@ impl Reply {
         })
     }
 }
-/// A whole answer: a chat-completions JSON object, or its SSE stream.
+/// A whole answer: a chat-completions or Messages JSON object, or a chat-completions SSE stream.
 pub fn parse_model(data: &[u8]) -> Result<ModelReply, ExecutionError> {
     let source = std::str::from_utf8(data).map_err(|_| ExecutionError::InvalidResponse)?;
     let mut reply = Reply::default();
     if source.trim_start().starts_with('{') {
         let v: Value = serde_json::from_str(source).map_err(|_| ExecutionError::InvalidResponse)?;
+        if v["type"] == "message" {
+            return messages_wire::parse(&v);
+        }
         let m = &v["choices"][0]["message"];
         if !m.is_object() {
             return Err(ExecutionError::InvalidResponse);
