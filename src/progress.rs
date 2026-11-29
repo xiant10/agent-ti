@@ -278,6 +278,9 @@ impl Ack {
             "<message>\n{}\n</message>",
             clip(input, MAX_INPUT_CHARS)
         ));
+        let config = &self.agent.config.models[&self.settings.model];
+        let (max_output_tokens, thinking_level) =
+            crate::messages_wire::short_call(config.api, MAX_OUTPUT_TOKENS);
         let request = ModelRequest {
             model: self.settings.model.clone(),
             messages: vec![
@@ -285,15 +288,14 @@ impl Ack {
                 Message::text("user", prompt),
             ],
             tools: vec![],
-            max_output_tokens: MAX_OUTPUT_TOKENS,
+            max_output_tokens,
             answer_only: false,
         };
-        let config = &self.agent.config.models[&self.settings.model];
         let run_token = crate::worker::model_token(&self.agent, config, &self.work).await;
         let call = adapters::ModelCall {
             config,
             agent: &self.agent.name,
-            thinking_level: "off",
+            thinking_level,
             timeout: Duration::from_millis(self.settings.timeout_ms),
             run_token: run_token.as_deref(),
             retry: &NO_RETRY,

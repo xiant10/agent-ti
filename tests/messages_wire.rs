@@ -516,3 +516,16 @@ async fn a_session_moved_to_chat_completions_sends_no_thinking() {
         "{sent}"
     );
 }
+
+/// A short call leaves room for the thinking Claude 5.5 does anyway, at low effort; Chat
+/// Completions keeps its cap and sends no thinking.
+#[test]
+fn a_short_call_leaves_room_for_thinking_on_the_messages_wire() {
+    use agent_ti::messages_wire::{SHORT_CALL_THINKING_TOKENS, short_call};
+    use agent_ti_config::Api;
+    assert_eq!(
+        short_call(Api::AnthropicMessages, 60),
+        (60 + SHORT_CALL_THINKING_TOKENS, "minimal")
+    );
+    assert_eq!(short_call(Api::ChatCompletions, 60), (60, "off"));
+}

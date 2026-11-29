@@ -7,6 +7,22 @@ use std::collections::BTreeMap;
 /// The `anthropic-version` sent with every Messages request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Output tokens a short call (an acknowledgement, a greeting) adds on this wire for thinking.
+pub const SHORT_CALL_THINKING_TOKENS: u32 = 1024;
+
+/// `max_tokens` and thinking level for a short call whose text needs `text_tokens`. Claude 5.5
+/// models think even with no thinking settings, and thinking counts against `max_tokens`, so on
+/// this wire a cap sized for the text alone can be spent before any text: the call asks for
+/// low effort and leaves room for the thinking. Chat Completions keeps the cap as it is.
+pub fn short_call(api: agent_ti_config::Api, text_tokens: u32) -> (u32, &'static str) {
+    match api {
+        agent_ti_config::Api::AnthropicMessages => {
+            (text_tokens + SHORT_CALL_THINKING_TOKENS, "minimal")
+        }
+        agent_ti_config::Api::ChatCompletions => (text_tokens, "off"),
+    }
+}
+
 /// pi-ai's effort for a thinking level; `off` sends no thinking settings at all, never
 /// `{"type": "disabled"}`, which Claude 5.5 models refuse.
 fn effort(level: &str) -> Option<&'static str> {
