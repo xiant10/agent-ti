@@ -48,7 +48,7 @@ impl AgentStore {
     /// is only on the first start with an archive.
     pub async fn archive_enable(&self) -> StoreResult<bool> {
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let on: Option<String> =
             sqlx::query_scalar("SELECT value FROM store_meta WHERE key='archive'")
                 .fetch_optional(&mut *tx)
@@ -269,7 +269,7 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut ids: Vec<String> = sqlx::query_scalar(
             "SELECT session_id FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND parent=$3",
         )
@@ -307,14 +307,14 @@ impl AgentStore {
     /// Replaces the holds the store's own retention honours.
     pub async fn archive_set_holds(&self, holds: &[ArchiveHold]) -> StoreResult<()> {
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         sqlx::query("DELETE FROM archive_holds")
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         for h in holds {
             sqlx::query(
-                "INSERT OR IGNORE INTO archive_holds(tenant_id,scope,owner_user_id) VALUES($1,$2,$3)",
+                "INSERT INTO archive_holds(tenant_id,scope,owner_user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
             )
             .bind(&h.tenant_id)
             .bind(&h.scope)

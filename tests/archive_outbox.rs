@@ -23,7 +23,9 @@ fn limits() -> StoreLimits {
     }
 }
 async fn open(path: &Path) -> AgentStore {
-    AgentStore::open(path, "assistant", limits()).await.unwrap()
+    agent_ti_store::testing::open(path, "assistant", limits())
+        .await
+        .unwrap()
 }
 fn create(user: &str, id: &str) -> CreateSession {
     CreateSession {

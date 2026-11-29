@@ -267,7 +267,7 @@ async fn test_grant_broker_full_lifecycle() {
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test.sqlite");
-    let store = AgentStore::open(&db_path, "assistant", test_store_limits())
+    let store = agent_ti_store::testing::open(&db_path, "assistant", test_store_limits())
         .await
         .unwrap();
     let scope = UserScope {
@@ -462,7 +462,7 @@ async fn test_grant_broker_retries_and_errors() {
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test.sqlite");
-    let store = AgentStore::open(&db_path, "assistant", test_store_limits())
+    let store = agent_ti_store::testing::open(&db_path, "assistant", test_store_limits())
         .await
         .unwrap();
     let scope = UserScope {

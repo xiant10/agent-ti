@@ -333,7 +333,7 @@ async fn test_offline_user_recovery_and_grant_token_separation() {
     // 3. Initialize SQLite store
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("offline_test.sqlite");
-    let store = AgentStore::open(
+    let store = agent_ti_store::testing::open(
         &db_path,
         "test_agent",
         StoreLimits {

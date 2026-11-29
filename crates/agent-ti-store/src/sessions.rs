@@ -228,7 +228,7 @@ impl AgentStore {
         }
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let fingerprint =
             digest(&json!({"profile":r.profile,"origin":r.origin,"metadata":r.metadata}));
         let existing = sqlx::query("SELECT fingerprint,session_id FROM create_keys WHERE tenant_id=$1 AND agent_id=$2 AND owner_user_id=$3 AND request_key=$4")
@@ -522,7 +522,7 @@ impl AgentStore {
         }
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, id).await?;
         if close {
             let busy: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status IN {PENDING}"))
@@ -577,7 +577,7 @@ impl AgentStore {
         let _guard =
             self.write_guard(r.input.len() + r.reply.as_ref().map_or(0, |p| p.text.len()) + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         let row = owned(&mut tx, &r.scope, &r.session_id).await?;
         let duplicate = sqlx::query("SELECT command_id,turn_id,fingerprint,reply,source,ordinal FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND request_key=$4")
@@ -684,7 +684,7 @@ impl AgentStore {
         }
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, id).await?;
         let inserted =
@@ -716,7 +716,7 @@ impl AgentStore {
     pub async fn withdraw_pending(&self, s: &UserScope, id: &str) -> StoreResult<Vec<String>> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, id).await?;
         let queued: Vec<(String, String)> = sqlx::query_as(
@@ -735,7 +735,7 @@ impl AgentStore {
     pub async fn retry(&self, s: &UserScope, id: &str) -> StoreResult<u64> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, id).await?;
         let rows = sqlx::query(
             "UPDATE commands SET status='queued', stalls=0, error=NULL WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status='parked'"
@@ -749,7 +749,7 @@ impl AgentStore {
     pub async fn claim_steered(&self, s: &UserScope, id: &str) -> StoreResult<Vec<Message>> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, id).await?;
         let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -853,7 +853,7 @@ impl AgentStore {
     ) -> StoreResult<bool> {
         let _guard = self.write_guard(summary.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let furthest: Option<i64> = sqlx::query_scalar(
@@ -893,7 +893,7 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         event(&mut tx, &mut out, s, session_id, payload).await?;
@@ -921,7 +921,7 @@ impl AgentStore {
         let encoded = encode(&trace)?;
         let _guard = self.write_guard(2 * encoded.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         write_flow(&mut tx, &mut out, s, session_id, trace).await?;
@@ -952,7 +952,7 @@ impl AgentStore {
             return Ok(());
         }
         let _guard = self.write_guard(running.as_ref().map_or(0, |t| 2 * t.len()) + 4096)?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let current: Option<String> = sqlx::query_scalar(
@@ -1005,7 +1005,7 @@ impl AgentStore {
     pub async fn claim(&self, command_id: &str) -> StoreResult<Option<Work>> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         let row = sqlx::query("SELECT c.*,s.owner_user_id,s.profile,s.child FROM commands c JOIN sessions s USING(tenant_id,agent_id,session_id) WHERE c.command_id=$1 AND c.status='queued'")
             .bind(command_id)
@@ -1101,7 +1101,7 @@ impl AgentStore {
         let input_digest = digest(&op.input);
         let _guard = self.write_guard(encode(&op.input)?.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         self.current(&mut tx, w, true).await?;
         let row=sqlx::query("SELECT input_digest,unsafe_effect,result FROM steps WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4 AND operation_id=$5")
@@ -1156,7 +1156,7 @@ impl AgentStore {
         }
         let _guard = self.write_guard(encoded.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         self.current(&mut tx, w, false).await?;
         sqlx::query("UPDATE steps SET result=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4 AND command_id=$5 AND operation_id=$6 AND result IS NULL")
@@ -1190,7 +1190,7 @@ impl AgentStore {
     pub async fn finish(&self, w: &Work, mut completion: Completion) -> StoreResult<()> {
         let _guard = self.write_guard(encode(&completion.messages)?.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         let row=sqlx::query("SELECT status,attempt,cancel_requested FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
             .bind(&w.scope.tenant_id).bind(&w.scope.agent_id).bind(&w.session_id).bind(&w.command_id).fetch_one(&mut *tx).await.map_err(db)?;
@@ -1292,7 +1292,7 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, session_id).await?;
         let encoded = encode(state)?;
         sqlx::query("INSERT INTO plugin_state(tenant_id,agent_id,session_id,plugin,state) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,agent_id,session_id,plugin) DO UPDATE SET state=excluded.state")
@@ -1311,7 +1311,7 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(text.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let command_id = format!("say_{}", uuid::Uuid::new_v4().simple());
@@ -1367,7 +1367,7 @@ impl AgentStore {
         let payload_str = encode(data)?;
         let _guard = self.write_guard(payload_str.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let command_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
@@ -1404,7 +1404,7 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(input.len() + answer.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let command_id = format!("ex_{}", uuid::Uuid::new_v4().simple());
@@ -1566,7 +1566,7 @@ impl AgentStore {
     ) -> StoreResult<ActivationResult> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, session_id).await?;
         let mut out = Vec::new();
         let plan = ToolActivationPlan {
@@ -1591,7 +1591,7 @@ impl AgentStore {
     ) -> StoreResult<ActivationResult> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, session_id).await?;
         let mut out = Vec::new();
         let plan = ToolActivationPlan {
@@ -1618,7 +1618,7 @@ impl AgentStore {
     {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         owned(&mut tx, s, session_id).await?;
         let row = sqlx::query(
             "SELECT offered, dynamic, skills FROM session_tools WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",

@@ -24,7 +24,9 @@ fn limits() -> StoreLimits {
     }
 }
 async fn open(path: &Path) -> AgentStore {
-    AgentStore::open(path, "assistant", limits()).await.unwrap()
+    agent_ti_store::testing::open(path, "assistant", limits())
+        .await
+        .unwrap()
 }
 fn create(s: &UserScope, id: &str) -> CreateSession {
     CreateSession {
@@ -188,7 +190,10 @@ async fn work_in_progress_keeps_everything() {
 #[tokio::test]
 async fn a_backup_taken_with_pending_work_restores_and_runs_it() {
     let dir = tempfile::tempdir().unwrap();
-    let store = open(&dir.path().join("assistant.sqlite")).await;
+    // VACUUM INTO is SQLite's backup: a Postgres store is backed up as its database.
+    let store = AgentStore::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
+        .await
+        .unwrap();
     let a = scope("alice");
     exchange(&store, &a, "assistant.r0.done", (1, 1)).await;
     let id = "assistant.r0.pending";
@@ -215,7 +220,9 @@ async fn a_backup_taken_with_pending_work_restores_and_runs_it() {
         .await
         .unwrap();
 
-    let restored = open(&target).await;
+    let restored = AgentStore::open(&target, "assistant", limits())
+        .await
+        .unwrap();
     assert_eq!(restored.recover().await.unwrap(), 1);
     assert_eq!(
         restored

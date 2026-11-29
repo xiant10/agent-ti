@@ -117,7 +117,9 @@ async fn before_prompt_answers_without_model_and_model_sees_exchange_in_next_tur
         max_input_bytes: 4096,
         restart_limit: 2,
     };
-    let store = AgentStore::open(&path, "test", limits).await.unwrap();
+    let store = agent_ti_store::testing::open(&path, "test", limits)
+        .await
+        .unwrap();
     let scope = UserScope {
         tenant_id: "ten_test".into(),
         agent_id: "test".into(),
@@ -302,7 +304,9 @@ async fn when_busy_reject_returns_conflict() {
         max_input_bytes: 4096,
         restart_limit: 2,
     };
-    let store = AgentStore::open(&path, "test", limits).await.unwrap();
+    let store = agent_ti_store::testing::open(&path, "test", limits)
+        .await
+        .unwrap();
     let scope = UserScope {
         tenant_id: "ten_test".into(),
         agent_id: "test".into(),

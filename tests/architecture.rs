@@ -43,6 +43,8 @@ fn cargo_dependency_boundaries() {
                 "thiserror",
                 "fs2",
                 "uuid",
+                // Its own tests' temporary SQLite files only.
+                "tempfile",
             ][..],
         ),
     ]

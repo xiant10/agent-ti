@@ -39,7 +39,7 @@ fn create(s: UserScope, id: &str, key: &str) -> CreateSession {
 async fn test_store_activate_and_evict_tools() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test.sqlite");
-    let store = AgentStore::open(&db_path, "assistant", limits())
+    let store = agent_ti_store::testing::open(&db_path, "assistant", limits())
         .await
         .unwrap();
     let s = scope("ten_test", "alice");
@@ -87,7 +87,7 @@ async fn test_store_activate_and_evict_tools() {
 async fn test_store_refresh_skills() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test_skills.sqlite");
-    let store = AgentStore::open(&db_path, "assistant", limits())
+    let store = agent_ti_store::testing::open(&db_path, "assistant", limits())
         .await
         .unwrap();
     let s = scope("ten_test", "alice");

@@ -17,8 +17,12 @@ lint:
 test:
 	cargo test --locked
 
+# The store's tests run twice: on SQLite, then on Postgres (TEST_STORE=postgres).
+STORE_TESTS = --test sessions --test steering --test operations --test plugins --test tools --test grants --test mcp --test archive_outbox
+
 test-db:
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' cargo test --locked
+	TEST_STORE=postgres TEST_DATABASE_URL='$(TEST_DATABASE_URL)' cargo test --locked $(STORE_TESTS)
 
 # The throwaway Postgres every t10 repo's tests share: started here, or reused
 # when another repo started it.

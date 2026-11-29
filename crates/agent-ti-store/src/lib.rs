@@ -251,13 +251,15 @@ pub enum Dialect {
     Sqlite,
     Postgres,
 }
-impl Dialect {
-    /// How a write transaction starts. SQLite takes its one write lock at once; Postgres
-    /// serializes a session's writes with row locks instead.
-    pub(crate) fn begin(self) -> &'static str {
-        match self {
-            Dialect::Sqlite => "BEGIN IMMEDIATE",
-            Dialect::Postgres => "BEGIN",
+/// How a write transaction starts. Both make one agent's write transactions run one at a time,
+/// which the store's quotas, keys and numbering rely on: SQLite takes its write lock at once, and
+/// Postgres takes the schema's transaction-scoped advisory lock, held until commit or rollback,
+/// across every replica.
+fn begin_statement(dialect: Dialect, schema: &str) -> String {
+    match dialect {
+        Dialect::Sqlite => "BEGIN IMMEDIATE".into(),
+        Dialect::Postgres => {
+            format!("BEGIN; SELECT pg_advisory_xact_lock(7410, hashtext('{schema}'))")
         }
     }
 }
@@ -308,6 +310,7 @@ pub struct AgentStore {
     pool: AnyPool,
     readers: AnyPool,
     dialect: Dialect,
+    begin: String,
     listener: std::sync::OnceLock<CommitListener>,
     agent: String,
     limits: StoreLimits,
@@ -377,6 +380,7 @@ impl AgentStore {
             pool,
             readers,
             dialect: Dialect::Sqlite,
+            begin: begin_statement(Dialect::Sqlite, ""),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
@@ -388,7 +392,14 @@ impl AgentStore {
     /// Opens (creating if missing) the schema `ti_<agent>` in the Postgres database at `url` as the
     /// store of `agent`. Every replica of the pool opens the same schema.
     pub async fn open_postgres(url: &str, agent: &str, limits: StoreLimits) -> StoreResult<Self> {
-        let schema = schema_name(agent);
+        Self::open_postgres_in(url, &schema_name(agent), agent, limits).await
+    }
+    async fn open_postgres_in(
+        url: &str,
+        schema: &str,
+        agent: &str,
+        limits: StoreLimits,
+    ) -> StoreResult<Self> {
         sqlx::any::install_default_drivers();
         {
             let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(url)
@@ -417,6 +428,7 @@ impl AgentStore {
             readers: pool.clone(),
             pool,
             dialect: Dialect::Postgres,
+            begin: begin_statement(Dialect::Postgres, schema),
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
@@ -475,6 +487,27 @@ pub mod testing {
                 panic!("TEST_DATABASE_URL is required under CI: the Postgres store's tests need it")
             }
             _ => None,
+        }
+    }
+    /// Which backend `open` uses: Postgres when `TEST_STORE=postgres`, which needs
+    /// `TEST_DATABASE_URL`; SQLite otherwise.
+    pub fn backend() -> Dialect {
+        match std::env::var("TEST_STORE").as_deref() {
+            Ok("postgres") => Dialect::Postgres,
+            _ => Dialect::Sqlite,
+        }
+    }
+    /// Opens the store a test means by `path`: that SQLite file, or on Postgres a schema of its
+    /// own named from the path, so reopening the path reopens the same store.
+    pub async fn open(path: &Path, agent: &str, limits: StoreLimits) -> StoreResult<AgentStore> {
+        match backend() {
+            Dialect::Sqlite => AgentStore::open(path, agent, limits).await,
+            Dialect::Postgres => {
+                let url = postgres_url().expect("TEST_STORE=postgres needs TEST_DATABASE_URL");
+                let key = digest(&format!("{}\u{0}{agent}", path.display()));
+                let schema = format!("ti_test_{}", &key[7..23]);
+                AgentStore::open_postgres_in(&url, &schema, agent, limits).await
+            }
         }
     }
     /// An agent name no other test uses, so its schema starts empty.

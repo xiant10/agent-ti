@@ -19,7 +19,9 @@ fn limits() -> StoreLimits {
     }
 }
 async fn open(path: &Path) -> AgentStore {
-    AgentStore::open(path, "assistant", limits()).await.unwrap()
+    agent_ti_store::testing::open(path, "assistant", limits())
+        .await
+        .unwrap()
 }
 fn create(s: UserScope, id: &str, key: &str) -> CreateSession {
     CreateSession {
@@ -305,9 +307,12 @@ async fn a_plugin_reply_is_placed_when_idle_and_queued_when_busy() {
 }
 #[tokio::test]
 async fn a_store_belongs_to_one_agent_and_one_process() {
+    // A SQLite file's lock and owner; a shared Postgres store is opened by every replica.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("assistant.sqlite");
-    let store = open(&path).await;
+    let store = AgentStore::open(&path, "assistant", limits())
+        .await
+        .unwrap();
     assert!(matches!(
         AgentStore::open(&path, "assistant", limits()).await,
         Err(StoreError::Conflict)

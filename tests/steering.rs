@@ -114,7 +114,7 @@ impl ExecutionHooks for SteerHooks {
 async fn places_a_steer_after_the_current_tool_round() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(
-        AgentStore::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
+        agent_ti_store::testing::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
             .await
             .unwrap(),
     );
@@ -258,9 +258,10 @@ async fn places_a_steer_after_the_current_tool_round() {
 #[tokio::test]
 async fn session_retry_unparks_parked_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let store = AgentStore::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
-        .await
-        .unwrap();
+    let store =
+        agent_ti_store::testing::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
+            .await
+            .unwrap();
     let s = scope("tenant1", "alice");
     let session_id = "assistant.r0.retry_test";
     store
@@ -323,9 +324,10 @@ async fn session_retry_unparks_parked_commands() {
 #[tokio::test]
 async fn withdraw_pending_and_cancel_give_up_on_parked_and_queued_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let store = AgentStore::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
-        .await
-        .unwrap();
+    let store =
+        agent_ti_store::testing::open(&dir.path().join("assistant.sqlite"), "assistant", limits())
+            .await
+            .unwrap();
     let s = scope("tenant1", "alice");
     let session_id = "assistant.r0.cancel_test";
     store
