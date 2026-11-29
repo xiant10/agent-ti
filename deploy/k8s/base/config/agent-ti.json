@@ -2,7 +2,7 @@
   "port": "${PORT:-18120}",
   "instanceId": "${AGENT_INSTANCE_ID:-agent-ti-0}",
   "logLevel": "${LOG_LEVEL:-info}",
-  "storage": { "kind": "sqlite", "dir": "${AGENT_DATA_DIR:-/data}" },
+  "storage": { "kind": "${AGENT_STORAGE_KIND:-sqlite}", "dir": "${AGENT_DATA_DIR:-/data}", "url": "${AGENT_STORAGE_URL:-}" },
   "auth": {
     "algorithms": "RS256,ES256",
     "jwksUrl": "${JWT_JWKS_URL:-http://auth-server.t10.svc.cluster.local:18000/.well-known/jwks.json}",

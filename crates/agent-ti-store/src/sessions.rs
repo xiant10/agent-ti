@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashSet};
 use tokio::sync::SemaphorePermit;
 
 mod archive;
+mod copy;
 mod leases;
+pub use copy::Copied;
 mod maintenance;
 mod notices;
 pub use archive::{ArchiveHold, ArchivedHeader, OutboxMessage, OutboxRow};

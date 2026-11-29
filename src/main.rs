@@ -13,7 +13,7 @@ async fn main() {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve", file] | ["check", file] => {
+        ["serve", file] | ["check", file] | ["store", "copy", file, _, _] => {
             match agent_ti_config::load_host(Path::new(file), &agent_ti_config::process_env) {
                 Ok(host) => Some(host),
                 Err(e) => {
@@ -58,9 +58,44 @@ async fn run(
                 );
             }
         }
+        // One agent's SQLite file into the host's shared Postgres store, with that agent stopped.
+        (Some("store"), Some(host)) if args.get(1).map(String::as_str) == Some("copy") => {
+            let (agent, file) = (&args[3], Path::new(&args[4]));
+            let agent_ti_config::Storage::Postgres { url } = &host.storage else {
+                return Err("store copy: the host file's storage.kind must be postgres".into());
+            };
+            let limits = agent_ti_store::StoreLimits {
+                max_sessions_per_tenant: host.limits.max_sessions_per_tenant,
+                max_sessions_per_user: u64::MAX,
+                max_queued_per_tenant: host.limits.max_queued_per_tenant,
+                max_queued_per_session: host.limits.max_queued_per_session,
+                max_input_bytes: usize::MAX,
+                restart_limit: 3,
+            };
+            let target = agent_ti_store::AgentStore::open_postgres(url, agent, limits)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "store copy: schema {}: {e:?}",
+                        agent_ti_store::schema_name(agent)
+                    )
+                })?;
+            let copied = target.copy_from_sqlite(file).await.map_err(|e| match e {
+                agent_ti_store::StoreError::Conflict => format!(
+                    "store copy: {} is in use, or schema {} already has sessions",
+                    file.display(),
+                    agent_ti_store::schema_name(agent)
+                ),
+                e => format!("store copy: {e:?}"),
+            })?;
+            for (table, rows) in &copied.rows {
+                println!("{table} {rows}");
+            }
+            target.close().await;
+        }
         _ => {
             return Err(
-                "usage: agent-ti serve <host.json> | check <host.json> | docs <addr>".into(),
+                "usage: agent-ti serve <host.json> | check <host.json> | docs <addr> | store copy <host.json> <agent> <file.sqlite>".into(),
             );
         }
     }

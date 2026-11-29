@@ -14,7 +14,7 @@ use std::{
 
 mod sessions;
 pub use sessions::{
-    ArchiveHold, ArchivedHeader, Ended, GRACE_MS, LEASE_MS, Notice, Notices, OutboxMessage,
+    ArchiveHold, ArchivedHeader, Copied, Ended, GRACE_MS, LEASE_MS, Notice, Notices, OutboxMessage,
     OutboxRow, Pruned, SessionUsage, Settled, ShipperLock, Summary, TaskMessage, TaskRow,
     UnattendedBudget,
 };
