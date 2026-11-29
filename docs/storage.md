@@ -90,6 +90,14 @@ Deltas are kept in a per-session memory ring (1,024 deltas or 1 MiB); a session 
 
 Off unless the host file asks ([configuration](configuration.md#retention-and-backups)). Retention works in batches of 100 sessions, so the writer isn't held for long: a session idle past `eventsDays` loses its events and steps, and one closed and idle past `closedSessionsDays` loses everything. Sessions with queued or running work are skipped. `next_event` stays, so a stream can tell its events are gone and start with a snapshot. Backups are `VACUUM INTO` on a reader connection, which gives a consistent copy while writers carry on (copying the file alone while WAL is active is not a backup). Restoring one with pending commands is tested: they run again, as after a crash.
 
+## The session archive
+
+With an `archive` section in the agent file, the store keeps a neutral copy of every top-level session in t10-sessions (the workspace's `contracts/sessions/`). Migration 0013's triggers add a numbered row to `archive_outbox` for each new session, each user or assistant message, each title change and each close, in the same transaction as the change, so a crash between commit and shipping loses nothing. The rows are pointers: the shipper (`src/archive.rs`) builds each record from the session and message they name, drops thinking and tool arguments, adds a tool's short result only from a server marked `resultsVisible`, and waits for that result while its turn runs. It removes rows once the archive answers `stored_through`. Child sessions aren't archived.
+
+The triggers write once `store_meta` has `archive = on`. The first start with an archive sets it after numbering every existing session in one transaction (`session.created`, its messages, `session.closed`), and it stays on, so a store run later without an archive keeps its outbox and ships it when one is back. A row the archive refused, or one it's missing because it was restored, is logged as an error; the lag `GET /v1/runtime` reports keeps it visible.
+
+The lifecycle feed's deletions remove a session whole, children, outbox rows and all, after cancelling its work, and are then confirmed. Its holds are kept in `archive_holds`, and retention below skips any closed session they cover.
+
 ## Later
 
 A shared PostgreSQL store with session leases, so any replica can run any session, stays an option (see [design.md](design.md#later-not-now)). It would need the same operations with fencing on every commit, a gateway that stops routing by replica, and the same tests on both stores.

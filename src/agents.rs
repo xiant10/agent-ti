@@ -62,6 +62,8 @@ pub struct Agent {
     pub tenant_skills: Option<Arc<crate::tenant_skills::TenantSkills>>,
     pub tenant_connectors: Option<Arc<crate::tenant_connectors::TenantConnectors>>,
     pub tenant_config: Option<Arc<crate::tenant_config::TenantConfigs>>,
+    /// Where this agent's sessions are archived, when its config has an `archive` section.
+    pub archive: Option<Arc<crate::archive::Archive>>,
     pub turn_pins: Arc<crate::tenant_skills::TurnPins>,
     /// Wakes the background-task supervisor (`tasks::supervise`).
     pub task_wake: tokio::sync::Notify,
@@ -437,11 +439,21 @@ impl Agent {
             .await;
         }
         let turn_pins = Arc::new(crate::tenant_skills::TurnPins::default());
+        let store = Arc::new(store);
+        let archive = config.archive.clone().map(|cfg| {
+            Arc::new(crate::archive::Archive::new(
+                cfg,
+                name.clone(),
+                instance_id.clone(),
+                store.clone(),
+            ))
+        });
         Ok(Self {
             name,
             version,
             instance_id,
-            store: Arc::new(store),
+            store,
+            archive,
             hub,
             plugins: loaded,
             instructions,
@@ -715,6 +727,24 @@ impl Agent {
         }
         let (agent, client) = (self.clone(), client.clone());
         tokio::spawn(async move { agent.list_servers(due, &client).await });
+    }
+    /// The MCP server a tool the model called belongs to, by its offered name, as an archive
+    /// record names it: a server in the config, or `agent-ti` for the harness's own tools.
+    pub fn tool_server(&self, name: &str) -> String {
+        let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        for (index, (listing, _)) in catalog.servers.iter().enumerate() {
+            if listing
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| t.name == name))
+                && let Some(server) = self.config.mcp_servers.get(index)
+            {
+                return server.name.clone();
+            }
+        }
+        if catalog.plugin_tools.iter().any(|t| t.name == name) {
+            return "plugin".into();
+        }
+        "agent-ti".into()
     }
     pub fn platform_tool_names(&self) -> Vec<String> {
         let catalog = self.catalog.read().unwrap();

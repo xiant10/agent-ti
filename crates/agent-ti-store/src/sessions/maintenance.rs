@@ -4,7 +4,7 @@ use super::*;
 
 const PRUNE_BATCH: i64 = 100;
 /// Tables a session's rows live in, children before what they refer to.
-const SESSION_TABLES: [&str; 12] = [
+pub(super) const SESSION_TABLES: [&str; 12] = [
     "task_messages",
     "tasks",
     "steps",
@@ -64,6 +64,7 @@ impl AgentStore {
         let roots: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT tenant_id,agent_id,session_id FROM sessions s WHERE status='closed' AND parent IS NULL AND last_active_at<? \
              AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status IN ('queued','running')) \
+             AND NOT EXISTS (SELECT 1 FROM archive_holds h WHERE h.tenant_id=s.tenant_id AND (h.scope='tenant' OR h.owner_user_id=s.owner_user_id)) \
              LIMIT ?",
         )
         .bind(cutoff)

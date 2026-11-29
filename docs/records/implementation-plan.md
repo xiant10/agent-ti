@@ -30,6 +30,8 @@ Status: revised 2026-11-05, when the design was changed to follow agent-pi (see 
 - Operations (step 12): `GET /metrics` (first token, run and tool latency per server, runs, tokens, active runs, open streams, store size); four read connections beside the writer; retention and online backups, off unless the host file asks; hook timeouts, with `before_tool_call` now refusing when it fails; `usage`, `taskUsage` and `limits.maxUnattendedTokens`; `scripts/perf-compare.mjs`.
 - Durable event replay and snapshots; Docker, Compose, Kubernetes base and smoke overlay mounting ConfigMaps directly; Ti Assistant in the platform picker as a text-only agent. The runtime keeps no agents of its own; Ti and the property agent are in `t10-agents`.
 
+- The `archive` capability (OpenSpec `add-session-archive`, Nov 28, 2026): the outbox with migration 0013, the shipper, the lifecycle feed with deletions, holds and drain, and `continuesFrom` from the archive. The workspace's contract suite passes it, and fails it when a record is dropped or a deletion skipped.
+
 ## Current code against the design
 
 Where today's code falls short of, or departs from, the design. Each is closed by the step named.

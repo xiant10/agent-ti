@@ -2,6 +2,7 @@
 //! through `agent-ti-config`'s config sources.
 pub mod adapters;
 pub mod agents;
+pub mod archive;
 pub mod auth;
 pub mod catalog;
 pub mod children;

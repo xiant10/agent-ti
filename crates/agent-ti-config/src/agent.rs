@@ -18,6 +18,9 @@ pub struct AgentConfig {
     pub tenant_skills: Option<TenantSkillsConfig>,
     pub tenant_connectors: Option<TenantConnectorsConfig>,
     pub tenant_config: Option<TenantConfigSettings>,
+    /// The session archive this agent ships its sessions to (the workspace's
+    /// `contracts/sessions/`); `None` ships nothing and lists no `archive` capability.
+    pub archive: Option<ArchiveConfig>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub grants: Option<GrantsConfig>,
     pub limits: AgentLimits,
@@ -43,6 +46,24 @@ pub struct TenantSkillsConfig {
 pub struct TenantConfigSettings {
     pub url: String,
     pub keep_tools: Vec<String>,
+}
+
+/// Where and how this agent ships its sessions to t10-sessions, and reads its lifecycle feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveConfig {
+    pub url: String,
+    /// auth-server, for this runtime's own `client_credentials` token.
+    pub auth_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// How often the lifecycle feed is read.
+    pub feed_seconds: u64,
+    /// The longest wait between attempts to ship.
+    pub retry_max_seconds: u64,
+    /// Records waiting to ship past which `/readyz` answers 503; sessions keep running.
+    pub backlog_limit: u64,
+    /// MCP servers marked `resultsVisible`, whose tool results a record may carry.
+    pub results_visible: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,6 +319,7 @@ const TOP: &[&str] = &[
     "tenantSkills",
     "tenantConnectors",
     "tenantConfig",
+    "archive",
     "mcpServers",
     "limits",
     "greeting",
@@ -375,6 +397,7 @@ const MCP: &[&str] = &[
     "maxDescriptionChars",
     "tokenHeader",
     "agentContext",
+    "resultsVisible",
     "token",
     "tokenFile",
     "tenants",
@@ -942,6 +965,7 @@ pub fn load_agent(
     };
 
     let mut mcp_servers = Vec::new();
+    let mut results_visible = Vec::new();
     for (index, value) in top
         .get("mcpServers")
         .and_then(Value::as_array)
@@ -956,6 +980,13 @@ pub fn load_agent(
             continue;
         }
         let name = r.string(s.get("name"), &format!("{at}.name"))?;
+        if r.boolean(
+            s.get("resultsVisible"),
+            &format!("{at}.resultsVisible"),
+            false,
+        )? {
+            results_visible.push(name.clone());
+        }
         if r.one_of(
             s.get("transport"),
             &format!("{at}.transport"),
@@ -1046,6 +1077,49 @@ pub fn load_agent(
             agent_context,
         });
     }
+
+    let archive = r.optional_object(
+        top.get("archive"),
+        "archive",
+        &[
+            "url",
+            "authUrl",
+            "clientId",
+            "clientSecret",
+            "feedSeconds",
+            "retryMaxSeconds",
+            "backlogLimit",
+        ],
+    )?;
+    // An empty url turns the archive off, so one config file serves both modes from the environment.
+    let archive_cfg = match r.optional_string(archive.get("url"), "archive.url")? {
+        Some(url) if !url.is_empty() => {
+            cluster_url(&url, &source, "archive.url")?;
+            let auth_url = r.string(archive.get("authUrl"), "archive.authUrl")?;
+            cluster_url(&auth_url, &source, "archive.authUrl")?;
+            Some(ArchiveConfig {
+                url: url.trim_end_matches('/').to_owned(),
+                auth_url: auth_url.trim_end_matches('/').to_owned(),
+                client_id: r.string(archive.get("clientId"), "archive.clientId")?,
+                client_secret: r.string(archive.get("clientSecret"), "archive.clientSecret")?,
+                feed_seconds: r
+                    .count(archive.get("feedSeconds"), "archive.feedSeconds", 5)?
+                    .max(1),
+                retry_max_seconds: r
+                    .count(
+                        archive.get("retryMaxSeconds"),
+                        "archive.retryMaxSeconds",
+                        30,
+                    )?
+                    .max(1),
+                backlog_limit: r
+                    .count(archive.get("backlogLimit"), "archive.backlogLimit", 10_000)?
+                    .max(1),
+                results_visible: results_visible.clone(),
+            })
+        }
+        _ => None,
+    };
 
     let l = r.optional_object(top.get("limits"), "limits", LIMITS)?;
     for field in ["maxConcurrentRuns", "maxBodyBytes"] {
@@ -1189,6 +1263,7 @@ pub fn load_agent(
         tenant_skills: tenant_skills_cfg,
         tenant_connectors: tenant_connectors_cfg,
         tenant_config: tenant_config_cfg,
+        archive: archive_cfg,
         mcp_servers,
         grants: grants_config,
         limits,

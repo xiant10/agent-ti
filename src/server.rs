@@ -138,6 +138,14 @@ fn storage(e: StoreError) -> Response {
     };
     fail(status, message)
 }
+/// A session already continues the one named: `409`, naming it, and no session is made.
+fn continued(id: Value, by: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":rpc_code(StatusCode::CONFLICT),"message":"this conversation already continues in another session","data":{"code":"session_continued","sessionId":by}}})),
+    )
+        .into_response()
+}
 fn ok(id: Value, result: Value, session: Option<&str>) -> Response {
     let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
     if let Some(s) = session
@@ -208,10 +216,18 @@ fn named_changes(params: &Value, current: &Value) -> Result<Option<Value>, &'sta
 }
 /// agent-pi's limit on a title.
 const MAX_TITLE_CHARS: usize = 200;
-fn session_value(s: Session) -> Value {
+/// What an agent's sessions support: every session's, and `archive` when it ships to one.
+fn capabilities(agent: &Agent) -> Vec<&'static str> {
+    let mut out = CAPABILITIES.to_vec();
+    if agent.archive.is_some() {
+        out.push("archive");
+    }
+    out
+}
+fn session_value(agent: &Agent, s: Session) -> Value {
     let parked = s.parked;
     let mut v = serde_json::to_value(s).unwrap();
-    v["capabilities"] = json!(CAPABILITIES);
+    v["capabilities"] = json!(capabilities(agent));
     v["tasks"] = json!([]);
     v["usage"] = json!({});
     v["parked"] = json!(parked);
@@ -943,6 +959,9 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
     }
     let result: StoreResult<Value> = match r.method.as_str() {
         "session.create" => {
+            if agent.archive.as_ref().is_some_and(|a| a.draining.load(Ordering::SeqCst)) {
+                return fail(StatusCode::SERVICE_UNAVAILABLE, "draining into the archive: new sessions go to another replica");
+            }
             let profile = r.params["profile"].as_str().unwrap_or(&agent.config.default_profile).to_owned();
             if !agent.config.profiles.contains_key(&profile) {
                 return fail(StatusCode::BAD_REQUEST, "unknown profile");
@@ -973,7 +992,35 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 metadata: r.params.get("metadata").cloned().unwrap_or(json!({})),
                 child: None,
             };
-            return match agent.store.create(request).await {
+            // Continuing a session from the archive: its owner's own token reads it, so no
+            // privileged path is added (`contracts/agent/README.md`, "Archive").
+            let created = match r.params["continuesFrom"].as_str() {
+                Some(from) => {
+                    let Some(archive) = &agent.archive else {
+                        return fail(StatusCode::BAD_REQUEST, "continuesFrom needs the archive capability");
+                    };
+                    if from.len() > 256 {
+                        return fail(StatusCode::BAD_REQUEST, "continuesFrom is a session ID");
+                    }
+                    if let Ok(Some(existing)) = agent.store.continuation_of(&s, from).await {
+                        return continued(r.id, &existing);
+                    }
+                    match archive.continue_from(&p.token, from).await {
+                        Ok(history) => agent.store.create_continued(request, from, &history).await,
+                        Err(crate::archive::Continue::NotFound) => return storage(StoreError::NotFound),
+                        Err(crate::archive::Continue::Continued(by)) => return continued(r.id, &by),
+                        Err(crate::archive::Continue::Unavailable(e)) => {
+                            tracing::warn!(error = %e, "archive unavailable for a continuation");
+                            return fail(StatusCode::SERVICE_UNAVAILABLE, "the archive can't be reached");
+                        }
+                    }
+                }
+                None => agent.store.create(request).await,
+            };
+            if created.is_ok() && let Some(archive) = &agent.archive {
+                archive.nudge();
+            }
+            return match created {
                 Ok((session, duplicate)) => {
                     let id = session.session_id.clone();
                     if !duplicate {
@@ -1024,14 +1071,14 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                             }
                         }
                     }
-                    ok(r.id, session_value(session), Some(&id))
+                    ok(r.id, session_value(&agent, session), Some(&id))
                 }
                 Err(e) => storage(e),
             };
         }
         "session.list" => agent.store.list(&s, r.params["after"].as_str().unwrap_or(""), r.params["limit"].as_u64().unwrap_or(50).min(100) as u32).await.map(|sessions| {
             let next = sessions.last().map(|s| s.session_id.clone());
-            json!({"sessions":sessions.into_iter().map(session_value).collect::<Vec<_>>(),"nextCursor":next})
+            json!({"sessions":sessions.into_iter().map(|x| session_value(&agent, x)).collect::<Vec<_>>(),"nextCursor":next})
         }),
         "session.get" => match agent.store.state(&s, &session_id).await {
             Ok(state) => match agent.store.tasks(&s, &session_id).await {
@@ -1040,7 +1087,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                     let spent = agent.store.usage(&s, &session_id).await.unwrap_or_default();
                     agent.store.children(&s, &session_id).await.map(|children| {
                         let profile = state.session.profile.clone();
-                        let mut value = session_value(state.session);
+                        let mut value = session_value(&agent, state.session);
                         value["subagents"] = json!(children);
                         value["tasks"] = json!(tasks);
                         for task in value["tasks"].as_array_mut().into_iter().flatten() {
@@ -1155,7 +1202,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 Ok(None) => r.params.get("metadata").cloned(),
                 Err(message) => return fail(StatusCode::BAD_REQUEST, message),
             };
-            agent.store.update(&s, &session_id, r.params["name"].as_str().map(str::to_owned), metadata, false).await.map(session_value)
+            agent.store.update(&s, &session_id, r.params["name"].as_str().map(str::to_owned), metadata, false).await.map(|x| session_value(&agent, x))
         }
         "session.close" => {
             let res = agent.store.update(&s, &session_id, None, None, true).await.map(|_| json!({"closed":true}));
@@ -1625,7 +1672,7 @@ async fn open_event_stream(
             _ => {
                 let busy = agent.store.state(&s, &id).await.map(|st| st.busy).unwrap_or(state.busy);
                 let tasks = agent.store.tasks(&s, &id).await.unwrap_or_default();
-                let mut payload = json!({"type":"snapshot","session":session_value(state.session),"busy":busy,"highWater":high_water,"partialText":partial.as_ref().map_or("", |p| p.text.as_str()),"inbox":[],"tasks":tasks});
+                let mut payload = json!({"type":"snapshot","session":session_value(&agent, state.session),"busy":busy,"highWater":high_water,"partialText":partial.as_ref().map_or("", |p| p.text.as_str()),"inbox":[],"tasks":tasks});
                 if let Some(partial) = &partial {
                     payload["partial"] = partial.value();
                 }
@@ -1700,16 +1747,16 @@ async fn open_event_stream(
     resp
 }
 async fn manifest_default(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
-    manifest(host, None, headers)
+    manifest(host, None, headers).await
 }
 async fn manifest_named(
     State(host): State<Arc<Host>>,
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    manifest(host, Some(name), headers)
+    manifest(host, Some(name), headers).await
 }
-fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> Response {
+async fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> Response {
     let agent = match endpoint(&host, name, &headers) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
@@ -1717,21 +1764,33 @@ fn manifest(host: Arc<Host>, name: Option<String>, headers: HeaderMap) -> Respon
     let profiles: Vec<&String> = agent.config.profiles.keys().collect();
     // An agent that takes a tenant's customization says so, with the model entries a tenant
     // may pick among, which t10-agent-control checks against what it allows.
-    let mut capabilities: Vec<&str> = CAPABILITIES.to_vec();
+    let mut capabilities = capabilities(&agent);
     if agent.tenant_config.is_some() {
         capabilities.push("tenant_config");
     }
     let models: Vec<&String> = agent.config.models.keys().collect();
-    Json(json!({
+    let mut manifest = json!({
         "contract":0,"harness":"ti","harness_version":env!("CARGO_PKG_VERSION"),"pool":agent.name,"agent":agent.name,
         "bundle":agent.version,"profiles":profiles,"capabilities":capabilities,"models":models,"builtin_tools":[],"methods":[]
-    }))
-    .into_response()
+    });
+    if let Some(archive) = &agent.archive {
+        let (records, seconds) = archive.lag().await;
+        manifest["archive"] = json!({"lag_records":records,"lag_seconds":seconds});
+        if archive.draining.load(Ordering::SeqCst) {
+            manifest["drained"] = json!(archive.drained.load(Ordering::SeqCst));
+        }
+    }
+    Json(manifest).into_response()
 }
 async fn ready(State(host): State<Arc<Host>>) -> Response {
     let mut healthy = host.accepting.load(Ordering::SeqCst);
     for agent in host.agents.values() {
         healthy &= agent.accepting.load(Ordering::SeqCst) && agent.store.healthy().await.is_ok();
+        // Past the archive's backlog, placement should pick another replica; this one's
+        // sessions keep running.
+        if let Some(archive) = &agent.archive {
+            healthy &= !archive.over_backlog().await;
+        }
     }
     if healthy {
         StatusCode::OK.into_response()
@@ -1826,6 +1885,9 @@ pub async fn start(config: HostConfig) -> Result<(), Box<dyn Error>> {
         }
         if let Some(backup) = &host.config.backup {
             tokio::spawn(crate::maintenance::back_up(agent.clone(), backup.clone()));
+        }
+        if agent.archive.is_some() {
+            tokio::spawn(crate::archive::run(host.clone(), agent.clone()));
         }
     }
     let scheduler = tokio::spawn(worker::schedule(host.clone()));

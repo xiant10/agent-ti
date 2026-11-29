@@ -43,7 +43,7 @@ Headers, tokens and SSE resume are as agent-pi's. Session IDs are `<agent>.<inst
 }
 ```
 
-`pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
+With an archive, `capabilities` adds `archive`, and the manifest adds `"archive": {"lag_records", "lag_seconds"}`, and `drained` while the lifecycle feed says to drain. `pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
 
 ## Methods
 
@@ -58,6 +58,7 @@ What's different in results:
 
 - `session.messages` has no `compaction` line; `compaction` events mark it instead.
 - `usage` counts input and output tokens only (`cacheRead` and `cacheWrite` are `0`), the session's own and foreground sub-agents' under `tools.subagents`.
+- `session.create` with `continuesFrom: <session ID>`, under the `archive` capability, starts a session with that one's messages from t10-sessions, read with the caller's own token: someone else's or a deleted one is `404`, and one already continued is `409` with `data.code: "session_continued"` and `data.sessionId`. While draining, `session.create` is `503`; every other method still answers.
 - A session created with `metadata.configDraft: true` runs on its owner's draft customization from `t10-agent-control`, read every turn.
 
 ## Events

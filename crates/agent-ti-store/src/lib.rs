@@ -18,7 +18,8 @@ use std::{
 
 mod sessions;
 pub use sessions::{
-    Ended, Pruned, SessionUsage, Settled, Summary, TaskMessage, TaskRow, UnattendedBudget,
+    ArchiveHold, ArchivedHeader, Ended, OutboxMessage, OutboxRow, Pruned, SessionUsage, Settled,
+    Summary, TaskMessage, TaskRow, UnattendedBudget,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

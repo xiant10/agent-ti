@@ -6,7 +6,9 @@ use sqlx::{Connection, Row, Sqlite, SqliteConnection, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::SemaphorePermit;
 
+mod archive;
 mod maintenance;
+pub use archive::{ArchiveHold, ArchivedHeader, OutboxMessage, OutboxRow};
 pub use maintenance::Pruned;
 
 type Committed = Vec<(String, DurableEvent)>;
@@ -208,6 +210,13 @@ impl AgentStore {
         Ok(())
     }
     pub async fn create(&self, r: CreateSession) -> StoreResult<(Session, bool)> {
+        self.create_with(r, None).await
+    }
+    async fn create_with(
+        &self,
+        r: CreateSession,
+        continued: Option<(&str, &[Message])>,
+    ) -> StoreResult<(Session, bool)> {
         if !key(&r.request_key)
             || r.scope.user_id.is_empty()
             || r.scope.user_id.len() > 256
@@ -259,6 +268,21 @@ impl AgentStore {
         sqlx::query("INSERT INTO sessions(tenant_id,agent_id,session_id,owner_user_id,config_version,profile,origin,metadata,created_at,last_active_at,parent,child) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id).bind(&r.scope.user_id).bind(&r.config_version).bind(&r.profile)
             .bind(encode(&r.origin)?).bind(encode(&r.metadata)?).bind(now).bind(now).bind(parent).bind(child).execute(&mut *tx).await.map_err(db)?;
+        if let Some((from, history)) = continued {
+            sqlx::query("UPDATE sessions SET continues_from=? WHERE tenant_id=? AND agent_id=? AND session_id=?")
+                .bind(from).bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id).execute(&mut *tx).await.map_err(db)?;
+            for (position, m) in history.iter().enumerate() {
+                message(
+                    &mut tx,
+                    &r.scope,
+                    &r.session_id,
+                    "continued",
+                    position as i64,
+                    m,
+                )
+                .await?;
+            }
+        }
         sqlx::query("INSERT INTO create_keys VALUES(?,?,?,?,?,?)")
             .bind(&r.scope.tenant_id)
             .bind(&r.scope.agent_id)
