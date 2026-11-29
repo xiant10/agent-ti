@@ -135,7 +135,7 @@ impl Archive {
                 "session.created" => {
                     let mut d = json!({
                         "tenant": header.tenant_id, "owner": header.owner_user_id, "agent": header.agent_id,
-                        "pool": self.pool, "replica": self.replica, "origin": origin(&header.origin),
+                        "pool": self.pool, "replica": creator(session, &self.replica), "origin": origin(&header.origin),
                     });
                     if !header.name.is_empty() {
                         d["title"] = json!(truncate_chars(&header.name, 500));
@@ -529,6 +529,16 @@ fn origin(v: &Value) -> Value {
     }
 }
 
+/// The replica a session's ID names, the one that created it. On a shared store the replica
+/// shipping the record may be another one, and the archive checks the ID's.
+fn creator<'a>(session: &'a str, fallback: &'a str) -> &'a str {
+    let mut parts = session.splitn(3, '.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(replica), Some(_)) if !replica.is_empty() => replica,
+        _ => fallback,
+    }
+}
+
 fn truncate_bytes(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
         return (text, false);
@@ -623,5 +633,20 @@ pub async fn run(host: Arc<Host>, agent: Arc<Agent>) {
             tracing::error!(agent = %agent.name, "archive shipper stopped");
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::creator;
+
+    #[test]
+    fn session_created_names_the_replica_in_the_id() {
+        assert_eq!(
+            creator("ti.agent-ti-0.5a55e05f", "agent-ti-1"),
+            "agent-ti-0"
+        );
+        assert_eq!(creator("ti.agent-ti-1.7", "agent-ti-1"), "agent-ti-1");
+        assert_eq!(creator("not-an-id", "agent-ti-1"), "agent-ti-1");
     }
 }
