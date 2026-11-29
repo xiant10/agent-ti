@@ -43,7 +43,7 @@ Headers, tokens and SSE resume are as agent-pi's. Session IDs are `<agent>.<inst
 }
 ```
 
-With an archive, `capabilities` adds `archive`, and the manifest adds `"archive": {"lag_records", "lag_seconds"}`, and `drained` while the lifecycle feed says to drain. `pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
+With an archive, `capabilities` adds `archive`, and the manifest adds `"archive": {"lag_records", "lag_seconds"}`, and `drained` while the lifecycle feed says to drain. On a shared store (`storage.kind: postgres`), `capabilities` adds `sharedStore`: the replica serves every session of its pool, whichever replica's name its ID carries, and answers `421` only for another pool's; `drained` stays `false`. See the workspace's `contracts/agent/README.md`, "Shared store". `pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
 
 ## Methods
 

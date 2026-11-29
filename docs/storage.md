@@ -3,12 +3,12 @@ title: "Storage and recovery"
 audience: contributor
 kind: design
 status: current
-summary: "agent-ti's SQLite storage and recovery: no lost input, resumed runs, reused results, resumable streams."
+summary: "agent-ti's storage and recovery, on SQLite or a Postgres store its replicas share: no lost input, resumed runs, reused results, resumable streams."
 ---
 
 # Storage and recovery
 
-Status: revised 2026-11-05. SQLite only. This is the part of agent-ti that replaces pi-durable, so it has to give the guarantees agent-pi gets from it: accepted input is never lost, a restarted process continues unfinished runs, a recorded model or tool result is reused rather than repeated, and event streams resume. What the code has today is in the [plan](records/implementation-plan.md#current-code-against-the-design).
+Status: revised 2026-11-29: a Postgres store that replicas share (`storage.kind: postgres`), beside SQLite. This is the part of agent-ti that replaces pi-durable, so it has to give the guarantees agent-pi gets from it: accepted input is never lost, a restarted process continues unfinished runs, a recorded model or tool result is reused rather than repeated, and event streams resume. What the code has today is in the [plan](records/implementation-plan.md#current-code-against-the-design).
 
 ## Store
 
@@ -22,7 +22,7 @@ Each agent has its own SQLite file, holding every tenant's sessions of that agen
 - Each file has one writer. Writes are admitted by count and bytes, so a burst returns 429 instead of growing memory. A storage error stops admission; work isn't continued from memory.
 - A small read pool next to the single writer, so SSE catch-up and listings don't queue behind writes.
 
-The runtime calls domain operations (`create`, `admit`, `claim`, `prepare`, `record`, `finish`, `cancel`, `events`, …), not SQL. Every operation takes the tenant, agent and user scope; another user's session returns not found.
+The runtime calls domain operations (`create`, `admit`, `claim`, `prepare`, `record`, `finish`, `cancel`, `events`, …), not SQL, and doesn't know which store is under them: one `AgentStore` runs on SQLite or Postgres through sqlx's `Any` driver, with the same SQL for both (`$n` placeholders, which SQLite reads too). Postgres's schema defines SQLite's `json_valid`, `json_extract` and `json_each` for that SQL, and integers are `BIGINT`. Every operation takes the tenant, agent and user scope; another user's session returns not found.
 
 ## Tables
 
@@ -98,9 +98,17 @@ The triggers write once `store_meta` has `archive = on`. The first start with an
 
 The lifecycle feed's deletions remove a session whole, children, outbox rows and all, after cancelling its work, and are then confirmed. Its holds are kept in `archive_holds`, and retention below skips any closed session they cover.
 
-## Later
+## A shared store
 
-A shared PostgreSQL store with session leases, so any replica can run any session, stays an option (see [design.md](design.md#later-not-now)). It would need the same operations with fencing on every commit, a gateway that stops routing by replica, and the same tests on both stores.
+With `storage.kind: postgres`, every agent a process runs keeps its own schema, `ti_<agent>`, in one database, and every replica of the pool opens the same schema. So any replica serves any session of its pool, with its full history, and a replica can be removed or lost without losing a conversation. Migrations are under `migrations/postgres`, twins of the SQLite ones, and a test compares the two schemas' columns. The manifest lists `sharedStore`.
+
+- **One writer at a time.** Each write transaction takes the schema's advisory lock (`pg_advisory_xact_lock`) as it begins, so writes stay serialized across replicas exactly as SQLite's `BEGIN IMMEDIATE` serializes them. Quotas, request keys and numbering rely on that. Reads take no lock.
+- **Leases.** Each replica registers under its `instanceId` in `replicas` and renews a heartbeat every 5 s. Times come from the database's clock. A command records the replica that admitted it and the one running it. A run whose runner's heartbeat is older than 15 s goes back on the queue, as after a crash, and any replica's scheduler claims it. A command another live replica admitted waits 3 s first, so a run normally happens where its client streams from. A restarted process takes its name over; an old one still alive finds out at its next heartbeat and stops.
+- **Fencing.** A claim increments the command's `attempt`, and every write a run makes checks it, so the runner a takeover replaced can't write: its writes fail with `Fenced`, and it ends the run without a terminal write. A replica that couldn't renew for 10 s stops its runs itself before anyone may take them, then queues them again once a heartbeat gets through. An unsafe call that was prepared but has no result isn't repeated, as after a crash.
+- **Notices.** A commit that wrote events sends `pg_notify` on the schema's channel inside its transaction, and a cancel names the runs it cancelled. Each replica listens: it reads another replica's events into its own streams, in order, catches the sessions it follows up after a lost connection, and cancels the runs named for it. Text deltas stay on the replica running the turn.
+- **The archive.** One replica ships the outbox at a time, holding a session-level advisory lock. Each replica follows its own lifecycle feed; a deletion another already applied is a no-op it still confirms. A replica of a shared store needs no drain.
+- **Moving a store.** `agent-ti store copy <host.json> <agent> <file.sqlite>` copies an agent's SQLite file, with its process stopped, into an empty schema in one transaction, keeping every ID.
+- **Backups** are the database's, as for every other t10 service; the `backup` setting is for SQLite only.
 
 ## Compaction
 
@@ -118,4 +126,4 @@ Each step the supervisor takes is one transaction, and every message has a reque
 
 ## Connections
 
-One writer connection and four read-only ones per store. Under WAL, readers don't wait for the writer or each other, and they see every committed transaction. Commits still go one at a time, which is what bounds a store's throughput (see the [measurements](records/validation.md#2026-11-05-step-12-operations)).
+On Postgres, eight connections per store, shared by reads and writes, plus one listening for notices and, on the replica that ships, one holding the shipping lock. On SQLite, one writer connection and four read-only ones per store. Under WAL, readers don't wait for the writer or each other, and they see every committed transaction. Commits still go one at a time, which is what bounds a store's throughput (see the [measurements](records/validation.md#2026-11-05-step-12-operations)).

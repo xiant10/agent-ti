@@ -113,7 +113,7 @@ Tenant skills and connectors are not config sources. Skills are per-tenant data 
 
 - `auth` takes agent-pi's JWT fields: `algorithms`, `jwksUrl`, `issuer`, `audience`, `requiredScopes` (a token without one gets 403), `userClaim`, `tenantClaim` (unset: every caller is in tenant `default`), `nameClaim`, `clockToleranceSec` (default 60).
 - `limits` are the process's: the body size, runs in the process and per tenant, and the per-tenant and per-session queue, stored sessions per tenant, event streams and parallel tool calls per round. The queue and session limits apply per agent, since each agent has its own store. Sessions and runs per user stay in each `agent.json`, as in agent-pi.
-- `storage.dir` holds one `<agent>.sqlite` per agent ([storage](storage.md#store)) and the config cache.
+- `storage.kind` is `sqlite` (the default) or `postgres`. With `sqlite`, `storage.dir` holds one `<agent>.sqlite` per agent ([storage](storage.md#store)). With `postgres`, `storage.url` names the database every replica of the pool shares, each agent keeps a schema `ti_<agent>` there ([storage](storage.md#a-shared-store)), and `instanceId` is required, one per replica. `storage.dir` holds the config cache either way.
 - `sources` names remote sources, their base URL and how they authenticate. The local filesystem needs no entry.
 - `agents` is one location or a comma-separated list. A plain path is a local file, or a folder: each of its subfolders with an `agent.json` is an agent, in name order, and other files are ignored. A folder with none fails startup. `<source>:<name>` reads agent `<name>` from a named source, at `GET <url>/<name>`; for example `control:sales`.
 - `defaultAgent` is the agent served at plain `/agent` and `/v1/runtime` (default: the first agent); every agent is also served at `/agents/{agent}/…`.
@@ -204,6 +204,7 @@ Both are off unless the host file asks, since removing conversations and where c
 | --- | --- |
 | `retention.eventsDays` | A session idle this long loses its events and finished steps. Its transcript stays, and a stream resuming from before them starts with a `snapshot` |
 | `retention.closedSessionsDays` | A session closed and idle this long is removed whole, its children with it |
+| `backup` | SQLite only: a host with `storage.kind: postgres` refuses it. Back up the database instead |
 | `backup.dir` | Each agent's copies go in `<dir>/<agent>/<millis>.sqlite`. Put it on another volume: a copy on the same volume doesn't survive losing it |
 | `backup.intervalMinutes`, `backup.keep` | How often (default 60), and how many to keep (default 24) |
 

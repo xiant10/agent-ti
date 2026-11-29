@@ -219,5 +219,4 @@ Also decided that day: all configuration is read through one config-source abstr
 These ideas from the first version are kept as options. None of them shapes the current design:
 
 - **Versioned agent publication:** digest-pinned agent revisions published through an API, with sessions pinned to a revision. Useful if agents are ever edited online; agent-pi's model (files in the image, a rollout to change them, tenant changes through agent-control) is enough today.
-- **PostgreSQL with leases**, so any replica can run any session. Needs a gateway and contract change; sticky SQLite replicas work for now.
 - **Wasm plugins** for tenant-supplied code.
