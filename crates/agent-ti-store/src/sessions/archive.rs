@@ -48,7 +48,7 @@ impl AgentStore {
     /// is only on the first start with an archive.
     pub async fn archive_enable(&self) -> StoreResult<bool> {
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let on: Option<String> =
             sqlx::query_scalar("SELECT value FROM store_meta WHERE key='archive'")
                 .fetch_optional(&mut *tx)
@@ -89,8 +89,8 @@ impl AgentStore {
     /// Sessions with rows to ship, the longest waiting first.
     pub async fn archive_pending(&self, limit: u32) -> StoreResult<Vec<String>> {
         let mut conn = self.read().await?;
-        sqlx::query_scalar("SELECT session_id FROM archive_outbox GROUP BY session_id ORDER BY MIN(at), session_id LIMIT ?")
-            .bind(limit)
+        sqlx::query_scalar("SELECT session_id FROM archive_outbox GROUP BY session_id ORDER BY MIN(at), session_id LIMIT $1")
+            .bind(i64::from(limit))
             .fetch_all(&mut *conn)
             .await
             .map_err(db)
@@ -104,7 +104,7 @@ impl AgentStore {
         limit: u32,
     ) -> StoreResult<Option<(ArchivedHeader, Vec<OutboxRow>)>> {
         let mut conn = self.read().await?;
-        let header = sqlx::query("SELECT tenant_id,owner_user_id,agent_id,origin,COALESCE(json_extract(metadata,'$.title'),name),continues_from FROM sessions WHERE session_id=?")
+        let header = sqlx::query("SELECT tenant_id,owner_user_id,agent_id,origin,COALESCE(json_extract(metadata,'$.title'),name),continues_from FROM sessions WHERE session_id=$1")
             .bind(session_id)
             .fetch_optional(&mut *conn)
             .await
@@ -128,10 +128,10 @@ impl AgentStore {
              FROM archive_outbox o \
              LEFT JOIN messages m ON m.session_id=o.session_id AND m.sequence=o.message_sequence \
              LEFT JOIN commands c ON c.tenant_id=m.tenant_id AND c.agent_id=m.agent_id AND c.session_id=m.session_id AND c.command_id=m.command_id \
-             WHERE o.session_id=? ORDER BY o.seq LIMIT ?",
+             WHERE o.session_id=$1 ORDER BY o.seq LIMIT $2",
         )
         .bind(session_id)
-        .bind(limit)
+        .bind(i64::from(limit))
         .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
@@ -171,7 +171,7 @@ impl AgentStore {
         }
         let mut conn = self.read().await?;
         let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT payload FROM messages WHERE session_id=? AND json_extract(payload,'$.role')='tool' AND json_extract(payload,'$.tool_call_id') IN (SELECT value FROM json_each(?))",
+            "SELECT payload FROM messages WHERE session_id=$1 AND json_extract(payload,'$.role')='tool' AND json_extract(payload,'$.tool_call_id') IN (SELECT value FROM json_each($2))",
         )
         .bind(session_id)
         .bind(serde_json::to_string(call_ids).unwrap_or_default())
@@ -191,7 +191,7 @@ impl AgentStore {
     /// Removes a session's rows up to `through`, once the archive stored them.
     pub async fn archive_trim(&self, session_id: &str, through: i64) -> StoreResult<()> {
         let mut conn = self.begin().await?;
-        sqlx::query("DELETE FROM archive_outbox WHERE session_id=? AND seq<=?")
+        sqlx::query("DELETE FROM archive_outbox WHERE session_id=$1 AND seq<=$2")
             .bind(session_id)
             .bind(through)
             .execute(&mut *conn)
@@ -202,7 +202,7 @@ impl AgentStore {
 
     async fn archive_drop(&self, session_id: &str) -> StoreResult<()> {
         let mut conn = self.begin().await?;
-        sqlx::query("DELETE FROM archive_outbox WHERE session_id=?")
+        sqlx::query("DELETE FROM archive_outbox WHERE session_id=$1")
             .bind(session_id)
             .execute(&mut *conn)
             .await
@@ -221,8 +221,8 @@ impl AgentStore {
     ) -> StoreResult<Vec<(String, String, String)>> {
         let mut conn = self.read().await?;
         sqlx::query_as(
-            "SELECT agent_id,session_id,owner_user_id FROM sessions WHERE parent IS NULL AND tenant_id=? \
-             AND (?='tenant' OR (?='owner' AND owner_user_id=?) OR (?='session' AND session_id=?))",
+            "SELECT agent_id,session_id,owner_user_id FROM sessions WHERE parent IS NULL AND tenant_id=$1 \
+             AND ($2='tenant' OR ($3='owner' AND owner_user_id=$4) OR ($5='session' AND session_id=$6))",
         )
         .bind(tenant_id)
         .bind(scope)
@@ -238,7 +238,7 @@ impl AgentStore {
     /// Whether a session has work queued or running.
     pub async fn archive_busy(&self, tenant_id: &str, session_id: &str) -> StoreResult<bool> {
         let mut conn = self.read().await?;
-        let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE tenant_id=? AND session_id=? AND status IN ('queued','running')")
+        let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running')")
         .bind(tenant_id)
         .bind(session_id)
         .fetch_one(&mut *conn)
@@ -269,9 +269,9 @@ impl AgentStore {
     ) -> StoreResult<()> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let mut ids: Vec<String> = sqlx::query_scalar(
-            "SELECT session_id FROM sessions WHERE tenant_id=? AND agent_id=? AND parent=?",
+            "SELECT session_id FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND parent=$3",
         )
         .bind(tenant_id)
         .bind(agent_id)
@@ -283,7 +283,7 @@ impl AgentStore {
         for id in &ids {
             for table in maintenance::SESSION_TABLES {
                 sqlx::query(&format!(
-                    "DELETE FROM {table} WHERE tenant_id=? AND agent_id=? AND session_id=?"
+                    "DELETE FROM {table} WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3"
                 ))
                 .bind(tenant_id)
                 .bind(agent_id)
@@ -293,7 +293,7 @@ impl AgentStore {
                 .map_err(db)?;
             }
             for table in ["archive_outbox", "archive_seq"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE session_id=?"))
+                sqlx::query(&format!("DELETE FROM {table} WHERE session_id=$1"))
                     .bind(id)
                     .execute(&mut *tx)
                     .await
@@ -307,14 +307,14 @@ impl AgentStore {
     /// Replaces the holds the store's own retention honours.
     pub async fn archive_set_holds(&self, holds: &[ArchiveHold]) -> StoreResult<()> {
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         sqlx::query("DELETE FROM archive_holds")
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         for h in holds {
             sqlx::query(
-                "INSERT OR IGNORE INTO archive_holds(tenant_id,scope,owner_user_id) VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO archive_holds(tenant_id,scope,owner_user_id) VALUES($1,$2,$3)",
             )
             .bind(&h.tenant_id)
             .bind(&h.scope)
@@ -330,7 +330,7 @@ impl AgentStore {
     /// A session of this owner's that already continues `from`, on this replica.
     pub async fn continuation_of(&self, s: &UserScope, from: &str) -> StoreResult<Option<String>> {
         let mut conn = self.read().await?;
-        sqlx::query_scalar("SELECT session_id FROM sessions WHERE tenant_id=? AND agent_id=? AND owner_user_id=? AND continues_from=? ORDER BY created_at LIMIT 1")
+        sqlx::query_scalar("SELECT session_id FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND owner_user_id=$3 AND continues_from=$4 ORDER BY created_at LIMIT 1")
             .bind(&s.tenant_id)
             .bind(&s.agent_id)
             .bind(&s.user_id)

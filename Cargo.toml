@@ -19,7 +19,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 thiserror = "2.0"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "any", "migrate", "macros"] }
 agent-ti-config = { path = "crates/agent-ti-config" }
 agent-ti-core = { path = "crates/agent-ti-core" }
 agent-ti-plugin-sdk = { path = "crates/agent-ti-plugin-sdk" }

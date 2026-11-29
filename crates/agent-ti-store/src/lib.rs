@@ -5,15 +5,11 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{
-    SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
-};
+use sqlx::{AnyPool, Executor, any::AnyPoolOptions};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     path::Path,
-    time::Duration,
 };
 
 mod sessions;
@@ -249,9 +245,37 @@ pub fn digest(value: &impl Serialize) -> String {
 pub type CommitListener = Box<dyn Fn(Vec<(String, DurableEvent)>) + Send + Sync>;
 /// Connections for reads, beside the one writer. Backups and streams resuming use them too.
 const READ_CONNECTIONS: u32 = 4;
+/// Which database a store is on. SQL is shared; this gives the few statements that differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+impl Dialect {
+    /// How a write transaction starts. SQLite takes its one write lock at once; Postgres
+    /// serializes a session's writes with row locks instead.
+    pub(crate) fn begin(self) -> &'static str {
+        match self {
+            Dialect::Sqlite => "BEGIN IMMEDIATE",
+            Dialect::Postgres => "BEGIN",
+        }
+    }
+}
+/// A SQLite URL for `path`, which sqlx percent-decodes.
+fn sqlite_url(path: &Path, mode: &str) -> String {
+    let mut encoded = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '%' | '?' | '#' | ' ' => encoded.push_str(&format!("%{:02X}", c as u32)),
+            _ => encoded.push(c),
+        }
+    }
+    format!("sqlite://{encoded}?mode={mode}")
+}
 pub struct AgentStore {
-    pool: SqlitePool,
-    readers: SqlitePool,
+    pool: AnyPool,
+    readers: AnyPool,
+    dialect: Dialect,
     listener: std::sync::OnceLock<CommitListener>,
     agent: String,
     limits: StoreLimits,
@@ -286,23 +310,24 @@ impl AgentStore {
             .map_err(|_| StoreError::Unavailable)?;
         lock.try_lock_exclusive()
             .map_err(|_| StoreError::Conflict)?;
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
             .max_connections(1)
-            .connect_with(options)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    conn.execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect(&sqlite_url(&path, "rwc"))
             .await
             .map_err(|_| StoreError::Unavailable)?;
         sqlx::migrate!("./migrations/sqlite")
             .run(&pool)
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        sqlx::query("INSERT INTO store_meta VALUES('agent',?) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO store_meta VALUES('agent',$1) ON CONFLICT DO NOTHING")
             .bind(agent)
             .execute(&pool)
             .await
@@ -316,19 +341,18 @@ impl AgentStore {
             return Err(StoreError::WrongAgent(owner));
         }
         // Readers don't wait for the writer under WAL, or for each other.
-        let readers = sqlx::sqlite::SqlitePoolOptions::new()
+        let readers = AnyPoolOptions::new()
             .max_connections(READ_CONNECTIONS)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&path)
-                    .read_only(true)
-                    .busy_timeout(Duration::from_secs(5)),
-            )
+            .after_connect(|conn, _| {
+                Box::pin(async move { conn.execute("PRAGMA busy_timeout=5000;").await.map(|_| ()) })
+            })
+            .connect(&sqlite_url(&path, "ro"))
             .await
             .map_err(|_| StoreError::Unavailable)?;
         Ok(Self {
             pool,
             readers,
+            dialect: Dialect::Sqlite,
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
@@ -355,7 +379,7 @@ impl AgentStore {
             return Ok(id.into());
         }
         let generated: String = uuid::Uuid::new_v4().simple().to_string()[..8].into();
-        sqlx::query("INSERT INTO store_meta VALUES('instance',?) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO store_meta VALUES('instance',$1) ON CONFLICT DO NOTHING")
             .bind(&generated)
             .execute(&self.pool)
             .await

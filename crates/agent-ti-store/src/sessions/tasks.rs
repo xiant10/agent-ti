@@ -87,7 +87,7 @@ pub struct Settled {
     pub budget: UnattendedBudget,
 }
 
-fn task_row(r: &sqlx::sqlite::SqliteRow) -> TaskRow {
+fn task_row(r: &sqlx::any::AnyRow) -> TaskRow {
     TaskRow {
         task_id: r.get("task_id"),
         name: r.get("name"),
@@ -95,7 +95,7 @@ fn task_row(r: &sqlx::sqlite::SqliteRow) -> TaskRow {
         child: r.get("child"),
         pending: r.get("pending"),
         run_at: r.get("run_at"),
-        timed_out: r.get("timed_out"),
+        timed_out: r.get::<i64, _>("timed_out") != 0,
         heard_at: r.get("heard_at"),
         last_report: r.get("last_report"),
         started_at: r.get("started_at"),
@@ -104,7 +104,7 @@ fn task_row(r: &sqlx::sqlite::SqliteRow) -> TaskRow {
 /// Commits `task.updated` when a task's status changes, as agent-pi's hub emits it.
 #[allow(clippy::too_many_arguments)]
 async fn status_event(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Any>,
     out: &mut Committed,
     s: &UserScope,
     session_id: &str,
@@ -127,7 +127,7 @@ async fn status_event(
 }
 /// Spends one of the parent's unattended runs for a wake, or makes it a note when none are left.
 async fn claim(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Any>,
     s: &UserScope,
     session_id: &str,
     wanted: &str,
@@ -136,7 +136,7 @@ async fn claim(
     if wanted == "note" {
         return Ok("note");
     }
-    let n = sqlx::query(&format!("UPDATE sessions SET unattended=unattended+1 WHERE tenant_id=? AND agent_id=? AND session_id=? AND unattended<? AND {TREE_SPENT}-spent_at_input<?"))
+    let n = sqlx::query(&format!("UPDATE sessions SET unattended=unattended+1 WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND unattended<$4 AND {TREE_SPENT}-spent_at_input<$5"))
         .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(budget.runs as i64).bind(budget.tokens.min(i64::MAX as u64) as i64).execute(&mut **tx).await.map_err(db)?;
     Ok(if n.rows_affected() == 1 {
         "wake"
@@ -159,10 +159,10 @@ impl AgentStore {
     ) -> StoreResult<Option<TaskRow>> {
         let _guard = self.write_guard(input.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
-        let q = "SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=?";
+        let q = "SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3";
         let rows = sqlx::query(q)
             .bind(&s.tenant_id)
             .bind(&s.agent_id)
@@ -182,10 +182,10 @@ impl AgentStore {
         }
         let task_id = format!("t{}", tasks.len() + 1);
         let now = now_ms();
-        sqlx::query("INSERT INTO tasks(tenant_id,agent_id,session_id,task_id,call_key,name,status,pending,run_at,started_at,active_at) VALUES(?,?,?,?,?,?,'working',1,?,?,?)")
+        sqlx::query("INSERT INTO tasks(tenant_id,agent_id,session_id,task_id,call_key,name,status,pending,run_at,started_at,active_at) VALUES($1,$2,$3,$4,$5,$6,'working',1,$7,$8,$9)")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(&task_id).bind(call_key).bind(name).bind(now).bind(now).bind(now)
             .execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,created_at) VALUES(?,?,?,?,?,'input',?,?)")
+        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,created_at) VALUES($1,$2,$3,$4,$5,'input',$6,$7)")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(&task_id).bind(format!("task-input:{call_key}")).bind(input).bind(now)
             .execute(&mut *tx).await.map_err(db)?;
         status_event(
@@ -193,7 +193,7 @@ impl AgentStore {
         )
         .await?;
         let row = sqlx::query(
-            "SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?",
+            "SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -214,13 +214,13 @@ impl AgentStore {
         task_id: &str,
         child: &str,
     ) -> StoreResult<()> {
-        sqlx::query("UPDATE tasks SET child=? WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=? AND child IS NULL")
+        sqlx::query("UPDATE tasks SET child=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4 AND task_id=$5 AND child IS NULL")
             .bind(child).bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).execute(&self.pool).await.map_err(db)?;
         Ok(())
     }
     /// A session's tasks, oldest first.
     pub async fn tasks(&self, s: &UserScope, session_id: &str) -> StoreResult<Vec<TaskRow>> {
-        let rows = sqlx::query("SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=? ORDER BY started_at, task_id")
+        let rows = sqlx::query("SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 ORDER BY started_at, task_id")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).fetch_all(&self.pool).await.map_err(db)?;
         Ok(rows.iter().map(task_row).collect())
     }
@@ -252,11 +252,11 @@ impl AgentStore {
     ) -> StoreResult<Result<(), String>> {
         let _guard = self.write_guard(message.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let mut out = Committed::new();
         owned(&mut tx, s, session_id).await?;
         let Some(row) = sqlx::query(
-            "SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?",
+            "SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -269,7 +269,7 @@ impl AgentStore {
             return Ok(Err(format!("There is no task {task_id}.")));
         };
         let task = task_row(&row);
-        let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_messages WHERE tenant_id=? AND agent_id=? AND session_id=? AND request_key=?")
+        let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_messages WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND request_key=$4")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(request_key).fetch_one(&mut *tx).await.map_err(db)?;
         if sent > 0 {
             return Ok(Ok(()));
@@ -288,10 +288,10 @@ impl AgentStore {
         } else {
             now
         };
-        sqlx::query("UPDATE tasks SET pending=pending+1,status='working',run_at=?,active_at=?,heard_at=NULL WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?")
+        sqlx::query("UPDATE tasks SET pending=pending+1,status='working',run_at=$1,active_at=$2,heard_at=NULL WHERE tenant_id=$3 AND agent_id=$4 AND session_id=$5 AND task_id=$6")
             .bind(run_at).bind(now).bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,urgent,created_at) VALUES(?,?,?,?,?,'input',?,?,?)")
-            .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(request_key).bind(message).bind(urgent).bind(now)
+        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,urgent,created_at) VALUES($1,$2,$3,$4,$5,'input',$6,$7,$8)")
+            .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(request_key).bind(message).bind(i64::from(urgent)).bind(now)
             .execute(&mut *tx).await.map_err(db)?;
         status_event(
             &mut tx,
@@ -310,8 +310,8 @@ impl AgentStore {
     }
     /// Messages not yet moved, oldest first, across this agent's sessions.
     pub async fn open_task_messages(&self, limit: u32) -> StoreResult<Vec<TaskMessage>> {
-        let rows = sqlx::query("SELECT m.*,s.owner_user_id FROM task_messages m JOIN sessions s USING(tenant_id,agent_id,session_id) WHERE m.status<>'done' ORDER BY m.created_at LIMIT ?")
-            .bind(limit).fetch_all(&self.pool).await.map_err(db)?;
+        let rows = sqlx::query("SELECT m.*,s.owner_user_id FROM task_messages m JOIN sessions s USING(tenant_id,agent_id,session_id) WHERE m.status<>'done' ORDER BY m.created_at LIMIT $1")
+            .bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(db)?;
         Ok(rows
             .iter()
             .map(|r| TaskMessage {
@@ -325,14 +325,14 @@ impl AgentStore {
                 request_key: r.get("request_key"),
                 kind: r.get("kind"),
                 content: r.get("content"),
-                urgent: r.get("urgent"),
+                urgent: r.get::<i64, _>("urgent") != 0,
                 level: r.get("level"),
                 status: r.get("status"),
             })
             .collect())
     }
     pub async fn task_message_status(&self, m: &TaskMessage, status: &str) -> StoreResult<()> {
-        sqlx::query("UPDATE task_messages SET status=? WHERE tenant_id=? AND agent_id=? AND session_id=? AND request_key=?")
+        sqlx::query("UPDATE task_messages SET status=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4 AND request_key=$5")
             .bind(status).bind(&m.scope.tenant_id).bind(&m.scope.agent_id).bind(&m.session_id).bind(&m.request_key)
             .execute(&self.pool).await.map_err(db)?;
         Ok(())
@@ -348,10 +348,10 @@ impl AgentStore {
         let (s, session_id) = (&input.scope, &input.session_id);
         let _guard = self.write_guard(report.as_ref().map_or(0, |r| r.content.len()) + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let mut out = Committed::new();
         let row = sqlx::query(
-            "SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?",
+            "SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -361,7 +361,7 @@ impl AgentStore {
         .await
         .map_err(db)?;
         let task = task_row(&row);
-        sqlx::query("UPDATE task_messages SET status='done' WHERE tenant_id=? AND agent_id=? AND session_id=? AND request_key=?")
+        sqlx::query("UPDATE task_messages SET status='done' WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND request_key=$4")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(&input.request_key).execute(&mut *tx).await.map_err(db)?;
         // The task ended meanwhile, and whatever ended it told the parent.
         if task.live() {
@@ -372,12 +372,12 @@ impl AgentStore {
                 _ => "idle",
             };
             let now = now_ms();
-            sqlx::query("UPDATE tasks SET pending=?,status=?,notes=0,timed_out=0,heard_at=NULL,active_at=?,run_at=?,last_report=COALESCE(?,last_report) WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?")
+            sqlx::query("UPDATE tasks SET pending=$1,status=$2,notes=0,timed_out=0,heard_at=NULL,active_at=$3,run_at=$4,last_report=COALESCE($5,last_report) WHERE tenant_id=$6 AND agent_id=$7 AND session_id=$8 AND task_id=$9")
                 .bind(pending).bind(status).bind(now).bind(now).bind(report.as_ref().map(|r| r.last_report.clone()))
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(&input.task_id).execute(&mut *tx).await.map_err(db)?;
             if let Some(r) = &report {
                 let level = claim(&mut tx, s, session_id, &r.wanted, r.budget).await?;
-                sqlx::query("INSERT OR IGNORE INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,level,created_at) VALUES(?,?,?,?,?,'report',?,?,?)")
+                sqlx::query("INSERT OR IGNORE INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,level,created_at) VALUES($1,$2,$3,$4,$5,'report',$6,$7,$8)")
                     .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(&input.task_id).bind(&r.report_key).bind(&r.content).bind(level).bind(now)
                     .execute(&mut *tx).await.map_err(db)?;
             }
@@ -410,10 +410,10 @@ impl AgentStore {
     ) -> StoreResult<Option<Option<String>>> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let mut out = Committed::new();
         let Some(row) = sqlx::query(
-            "SELECT * FROM tasks WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?",
+            "SELECT * FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -431,14 +431,14 @@ impl AgentStore {
         }
         let now = now_ms();
         let text = report.as_ref().map(|r| r.text);
-        sqlx::query("UPDATE tasks SET status=?,active_at=?,last_report=COALESCE(?,last_report) WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=?")
+        sqlx::query("UPDATE tasks SET status=$1,active_at=$2,last_report=COALESCE($3,last_report) WHERE tenant_id=$4 AND agent_id=$5 AND session_id=$6 AND task_id=$7")
             .bind(status).bind(now).bind(text).bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).execute(&mut *tx).await.map_err(db)?;
         // Inputs it hadn't taken are dropped with it.
-        sqlx::query("UPDATE task_messages SET status='done' WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=? AND kind='input'")
+        sqlx::query("UPDATE task_messages SET status='done' WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4 AND kind='input'")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).execute(&mut *tx).await.map_err(db)?;
         if let Some(r) = report {
             let level = claim(&mut tx, s, session_id, r.wanted, r.budget).await?;
-            sqlx::query("INSERT OR IGNORE INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,level,created_at) VALUES(?,?,?,?,?,'report',?,?,?)")
+            sqlx::query("INSERT OR IGNORE INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,level,created_at) VALUES($1,$2,$3,$4,$5,'report',$6,$7,$8)")
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(r.key).bind(r.content).bind(level).bind(now)
                 .execute(&mut *tx).await.map_err(db)?;
         }
@@ -466,13 +466,13 @@ impl AgentStore {
         task_id: &str,
         run_at: i64,
     ) -> StoreResult<bool> {
-        let n = sqlx::query("UPDATE tasks SET timed_out=1 WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=? AND status='working' AND timed_out=0 AND run_at=?")
+        let n = sqlx::query("UPDATE tasks SET timed_out=1 WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4 AND status='working' AND timed_out=0 AND run_at=$5")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(run_at).execute(&self.pool).await.map_err(db)?;
         Ok(n.rows_affected() == 1)
     }
     /// Whether a session has a command running, rather than queued.
     pub async fn running(&self, s: &UserScope, session_id: &str) -> StoreResult<bool> {
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE tenant_id=? AND agent_id=? AND session_id=? AND status='running'")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status='running'")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).fetch_one(&self.pool).await.map_err(db)?;
         Ok(n > 0)
     }
@@ -484,7 +484,7 @@ impl AgentStore {
         task_id: &str,
         run_at: i64,
     ) -> StoreResult<()> {
-        sqlx::query("UPDATE tasks SET run_at=? WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=? AND status='working' AND run_at=?")
+        sqlx::query("UPDATE tasks SET run_at=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4 AND task_id=$5 AND status='working' AND run_at=$6")
             .bind(now_ms()).bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(run_at).execute(&self.pool).await.map_err(db)?;
         Ok(())
     }
@@ -495,7 +495,7 @@ impl AgentStore {
     pub async fn usage(&self, s: &UserScope, session_id: &str) -> StoreResult<SessionUsage> {
         let mut conn = self.read().await?;
         let (input, output): (i64, i64) = sqlx::query_as(
-            "SELECT input_tokens,output_tokens FROM sessions WHERE tenant_id=? AND agent_id=? AND session_id=?",
+            "SELECT input_tokens,output_tokens FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -504,7 +504,7 @@ impl AgentStore {
         .await
         .map_err(db)?;
         let (child_input, child_output): (i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0) FROM sessions c WHERE c.tenant_id=? AND c.agent_id=? AND c.parent=? \
+            "SELECT COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0) FROM sessions c WHERE c.tenant_id=$1 AND c.agent_id=$2 AND c.parent=$3 \
              AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.tenant_id=c.tenant_id AND t.agent_id=c.agent_id AND t.session_id=c.parent AND t.child=c.session_id)",
         )
         .bind(&s.tenant_id)
@@ -515,7 +515,7 @@ impl AgentStore {
         .map_err(db)?;
         let tasks: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT t.task_id,c.input_tokens,c.output_tokens FROM tasks t JOIN sessions c ON c.tenant_id=t.tenant_id AND c.agent_id=t.agent_id AND c.session_id=t.child \
-             WHERE t.tenant_id=? AND t.agent_id=? AND t.session_id=?",
+             WHERE t.tenant_id=$1 AND t.agent_id=$2 AND t.session_id=$3",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -537,20 +537,20 @@ impl AgentStore {
     pub async fn add_spent(&self, w: &Work, input: u64, output: u64) -> StoreResult<()> {
         let s = &w.scope;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-        sqlx::query("UPDATE sessions SET input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE tenant_id=? AND agent_id=? AND session_id=?")
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        sqlx::query("UPDATE sessions SET input_tokens=input_tokens+$1,output_tokens=output_tokens+$2 WHERE tenant_id=$3 AND agent_id=$4 AND session_id=$5")
             .bind(input as i64).bind(output as i64).bind(&s.tenant_id).bind(&s.agent_id).bind(&w.session_id).execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("UPDATE commands SET input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE command_id=?")
+        sqlx::query("UPDATE commands SET input_tokens=input_tokens+$1,output_tokens=output_tokens+$2 WHERE command_id=$3")
             .bind(input as i64).bind(output as i64).bind(&w.command_id).execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(())
     }
     /// A user spoke in the session: idle tasks' reply clocks start, and unattended runs reset.
     pub async fn tasks_heard(&self, s: &UserScope, session_id: &str) -> StoreResult<()> {
-        sqlx::query("UPDATE tasks SET heard_at=? WHERE tenant_id=? AND agent_id=? AND session_id=? AND status IN ('idle','failed') AND heard_at IS NULL")
+        sqlx::query("UPDATE tasks SET heard_at=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4 AND status IN ('idle','failed') AND heard_at IS NULL")
             .bind(now_ms()).bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).execute(&self.pool).await.map_err(db)?;
         sqlx::query(&format!(
-            "UPDATE sessions SET unattended=0,spent_at_input={TREE_SPENT} WHERE tenant_id=? AND agent_id=? AND session_id=?"
+            "UPDATE sessions SET unattended=0,spent_at_input={TREE_SPENT} WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3"
         ))
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
@@ -575,13 +575,13 @@ impl AgentStore {
     ) -> StoreResult<Result<(), String>> {
         let _guard = self.write_guard(content.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-        let done: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_messages WHERE tenant_id=? AND agent_id=? AND session_id=? AND request_key=?")
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
+        let done: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_messages WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND request_key=$4")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(request_key).fetch_one(&mut *tx).await.map_err(db)?;
         if done > 0 {
             return Ok(Ok(()));
         }
-        let n = sqlx::query("UPDATE tasks SET notes=notes+1 WHERE tenant_id=? AND agent_id=? AND session_id=? AND task_id=? AND status IN ('working','idle','failed') AND notes<?")
+        let n = sqlx::query("UPDATE tasks SET notes=notes+1 WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND task_id=$4 AND status IN ('working','idle','failed') AND notes<$5")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(max).execute(&mut *tx).await.map_err(db)?;
         if n.rows_affected() == 0 {
             return Ok(Err(
@@ -592,7 +592,7 @@ impl AgentStore {
             Some((wanted, budget)) => claim(&mut tx, s, session_id, wanted, budget).await?,
             None => "note",
         };
-        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,urgent,level,created_at) VALUES(?,?,?,?,?,'report',?,1,?,?)")
+        sqlx::query("INSERT INTO task_messages(tenant_id,agent_id,session_id,task_id,request_key,kind,content,urgent,level,created_at) VALUES($1,$2,$3,$4,$5,'report',$6,1,$7,$8)")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(task_id).bind(request_key).bind(content).bind(level).bind(now_ms())
             .execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
@@ -611,9 +611,9 @@ impl AgentStore {
     ) -> StoreResult<bool> {
         let _guard = self.write_guard(content.len() + 4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         owned(&mut tx, s, session_id).await?;
-        let busy: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM commands WHERE tenant_id=? AND agent_id=? AND session_id=? AND status IN {PENDING}"))
+        let busy: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND status IN {PENDING}"))
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).fetch_one(&mut *tx).await.map_err(db)?;
         if busy > 0 {
             return Ok(false);
@@ -637,7 +637,7 @@ impl AgentStore {
         session_id: &str,
         request_key: &str,
     ) -> StoreResult<bool> {
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages m JOIN commands c USING(tenant_id,agent_id,session_id,command_id) WHERE m.tenant_id=? AND m.agent_id=? AND m.session_id=? AND c.request_key=?")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages m JOIN commands c USING(tenant_id,agent_id,session_id,command_id) WHERE m.tenant_id=$1 AND m.agent_id=$2 AND m.session_id=$3 AND c.request_key=$4")
             .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(request_key).fetch_one(&self.pool).await.map_err(db)?;
         Ok(n > 0)
     }

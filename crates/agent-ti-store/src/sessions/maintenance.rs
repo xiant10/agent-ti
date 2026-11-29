@@ -60,12 +60,12 @@ impl AgentStore {
     async fn prune_closed(&self, cutoff: i64) -> StoreResult<u64> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         let roots: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT tenant_id,agent_id,session_id FROM sessions s WHERE status='closed' AND parent IS NULL AND last_active_at<? \
+            "SELECT tenant_id,agent_id,session_id FROM sessions s WHERE status='closed' AND parent IS NULL AND last_active_at<$1 \
              AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status IN ('queued','running')) \
              AND NOT EXISTS (SELECT 1 FROM archive_holds h WHERE h.tenant_id=s.tenant_id AND (h.scope='tenant' OR h.owner_user_id=s.owner_user_id)) \
-             LIMIT ?",
+             LIMIT $2",
         )
         .bind(cutoff)
         .bind(PRUNE_BATCH)
@@ -75,7 +75,7 @@ impl AgentStore {
         for (tenant, agent, root) in &roots {
             // One level deep, as delegation is. A child's rows go first, for the foreign keys.
             let mut ids: Vec<String> = sqlx::query_scalar(
-                "SELECT session_id FROM sessions WHERE tenant_id=? AND agent_id=? AND parent=?",
+                "SELECT session_id FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND parent=$3",
             )
             .bind(tenant)
             .bind(agent)
@@ -87,7 +87,7 @@ impl AgentStore {
             for id in &ids {
                 for table in SESSION_TABLES {
                     let statement = format!(
-                        "DELETE FROM {table} WHERE tenant_id=? AND agent_id=? AND session_id=?"
+                        "DELETE FROM {table} WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3"
                     );
                     sqlx::query(&statement)
                         .bind(tenant)
@@ -105,13 +105,13 @@ impl AgentStore {
     async fn prune_idle(&self, cutoff: i64) -> StoreResult<u64> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let mut tx = conn.begin_with(self.dialect.begin()).await.map_err(db)?;
         // `next_event` stays, so a stream that resumes later can tell its events are gone.
         let sessions: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT tenant_id,agent_id,session_id FROM sessions s WHERE last_active_at<? \
+            "SELECT tenant_id,agent_id,session_id FROM sessions s WHERE last_active_at<$1 \
              AND EXISTS (SELECT 1 FROM events e WHERE e.tenant_id=s.tenant_id AND e.agent_id=s.agent_id AND e.session_id=s.session_id) \
              AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status IN ('queued','running')) \
-             LIMIT ?",
+             LIMIT $2",
         )
         .bind(cutoff)
         .bind(PRUNE_BATCH)
@@ -120,8 +120,8 @@ impl AgentStore {
         .map_err(db)?;
         for (tenant, agent, id) in &sessions {
             for statement in [
-                "DELETE FROM events WHERE tenant_id=? AND agent_id=? AND session_id=?",
-                "DELETE FROM steps WHERE tenant_id=? AND agent_id=? AND session_id=?",
+                "DELETE FROM events WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",
+                "DELETE FROM steps WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",
             ] {
                 sqlx::query(statement)
                     .bind(tenant)
@@ -141,7 +141,7 @@ impl AgentStore {
         owned(&mut conn, s, id).await?;
         let (first, last): (Option<i64>, i64) = sqlx::query_as(
             "SELECT (SELECT MIN(sequence) FROM events e WHERE e.tenant_id=s.tenant_id AND e.agent_id=s.agent_id AND e.session_id=s.session_id), next_event \
-             FROM sessions s WHERE tenant_id=? AND agent_id=? AND session_id=?",
+             FROM sessions s WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",
         )
         .bind(&s.tenant_id)
         .bind(&s.agent_id)
