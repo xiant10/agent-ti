@@ -613,3 +613,54 @@ fn a_model_entry_chooses_its_api() {
         assert!(error.contains(says), "{api}: {error}");
     }
 }
+
+#[test]
+fn storage_is_sqlite_by_default_or_a_shared_postgres_with_named_replicas() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        host_file(dir.path(), "agents", json!({})).storage,
+        Storage::Sqlite
+    );
+    let shared = host_file(
+        dir.path(),
+        "agents",
+        json!({"instanceId": "ti-0", "storage": {"kind": "postgres", "url": "postgres://ti@db:5432/agent_ti", "dir": dir.path().join("data")}}),
+    );
+    assert_eq!(
+        shared.storage,
+        Storage::Postgres {
+            url: "postgres://ti@db:5432/agent_ti".into()
+        }
+    );
+    let refused = |extra: Value, word: &str| {
+        let mut host = json!({
+            "auth": {"algorithms": "ES256", "jwksUrl": "http://auth-server:18000/jwks", "issuer": "t10", "audience": "t10"},
+            "agents": "agents",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            host[k] = v.clone();
+        }
+        std::fs::write(dir.path().join("refused.json"), host.to_string()).unwrap();
+        let error = load_host(&dir.path().join("refused.json"), &env(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(word), "{error}");
+    };
+    // Every replica on one store needs its own name.
+    refused(
+        json!({"storage": {"kind": "postgres", "url": "postgres://db/agent_ti"}}),
+        "instanceId",
+    );
+    refused(
+        json!({"instanceId": "ti-0", "storage": {"kind": "postgres"}}),
+        "storage.url",
+    );
+    refused(
+        json!({"storage": {"url": "postgres://db/agent_ti"}}),
+        "storage.url",
+    );
+    refused(
+        json!({"instanceId": "ti-0", "storage": {"kind": "postgres", "url": "postgres://db/agent_ti"}, "backup": {"dir": "b"}}),
+        "backup",
+    );
+}

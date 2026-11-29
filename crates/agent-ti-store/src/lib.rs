@@ -261,6 +261,38 @@ impl Dialect {
         }
     }
 }
+/// Connections to Postgres for one agent's store, shared by reads and writes.
+const POSTGRES_CONNECTIONS: u32 = 8;
+/// The Postgres schema of an agent's store.
+pub fn schema_name(agent: &str) -> String {
+    let safe: String = agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("ti_{safe}")
+}
+/// Records which agent the store belongs to, and refuses a store that belongs to another.
+async fn claim_agent(pool: &AnyPool, agent: &str) -> StoreResult<()> {
+    sqlx::query("INSERT INTO store_meta VALUES('agent',$1) ON CONFLICT DO NOTHING")
+        .bind(agent)
+        .execute(pool)
+        .await
+        .map_err(|_| StoreError::Unavailable)?;
+    let owner: String = sqlx::query_scalar("SELECT value FROM store_meta WHERE key='agent'")
+        .fetch_one(pool)
+        .await
+        .map_err(|_| StoreError::Unavailable)?;
+    if owner != agent {
+        return Err(StoreError::WrongAgent(owner));
+    }
+    Ok(())
+}
 /// A SQLite URL for `path`, which sqlx percent-decodes.
 fn sqlite_url(path: &Path, mode: &str) -> String {
     let mut encoded = String::new();
@@ -281,8 +313,9 @@ pub struct AgentStore {
     limits: StoreLimits,
     writes: tokio::sync::Semaphore,
     write_bytes: tokio::sync::Semaphore,
-    // OS lock lasts for the store lifetime, including outstanding SQL operations.
-    _lock: File,
+    // SQLite: the OS lock lasts for the store lifetime, including outstanding SQL operations.
+    // Postgres needs none: leases decide who runs a session's work.
+    _lock: Option<File>,
 }
 impl AgentStore {
     /// Opens (creating if missing) `path` as the store of `agent`.
@@ -327,18 +360,9 @@ impl AgentStore {
             .run(&pool)
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        sqlx::query("INSERT INTO store_meta VALUES('agent',$1) ON CONFLICT DO NOTHING")
-            .bind(agent)
-            .execute(&pool)
-            .await
-            .map_err(|_| StoreError::Unavailable)?;
-        let owner: String = sqlx::query_scalar("SELECT value FROM store_meta WHERE key='agent'")
-            .fetch_one(&pool)
-            .await
-            .map_err(|_| StoreError::Unavailable)?;
-        if owner != agent {
+        if let Err(e) = claim_agent(&pool, agent).await {
             pool.close().await;
-            return Err(StoreError::WrongAgent(owner));
+            return Err(e);
         }
         // Readers don't wait for the writer under WAL, or for each other.
         let readers = AnyPoolOptions::new()
@@ -356,10 +380,53 @@ impl AgentStore {
             listener: std::sync::OnceLock::new(),
             agent: agent.into(),
             limits,
-            _lock: lock,
+            _lock: Some(lock),
             writes: tokio::sync::Semaphore::new(64),
             write_bytes: tokio::sync::Semaphore::new(8 * 1024 * 1024),
         })
+    }
+    /// Opens (creating if missing) the schema `ti_<agent>` in the Postgres database at `url` as the
+    /// store of `agent`. Every replica of the pool opens the same schema.
+    pub async fn open_postgres(url: &str, agent: &str, limits: StoreLimits) -> StoreResult<Self> {
+        let schema = schema_name(agent);
+        sqlx::any::install_default_drivers();
+        {
+            let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(url)
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+            conn.execute(format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"").as_str())
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+        }
+        let search_path = format!("SET search_path TO \"{schema}\"");
+        let pool = AnyPoolOptions::new()
+            .max_connections(POSTGRES_CONNECTIONS)
+            .after_connect(move |conn, _| {
+                let search_path = search_path.clone();
+                Box::pin(async move { conn.execute(search_path.as_str()).await.map(|_| ()) })
+            })
+            .connect(url)
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        sqlx::migrate!("./migrations/postgres")
+            .run(&pool)
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        claim_agent(&pool, agent).await?;
+        Ok(Self {
+            readers: pool.clone(),
+            pool,
+            dialect: Dialect::Postgres,
+            listener: std::sync::OnceLock::new(),
+            agent: agent.into(),
+            limits,
+            _lock: None,
+            writes: tokio::sync::Semaphore::new(64),
+            write_bytes: tokio::sync::Semaphore::new(8 * 1024 * 1024),
+        })
+    }
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
     }
     /// Events are published only after their transaction commits, through this listener.
     pub fn on_commit(&self, listener: CommitListener) {
@@ -392,5 +459,60 @@ impl AgentStore {
     pub async fn close(self) {
         self.readers.close().await;
         self.pool.close().await;
+    }
+}
+
+/// For tests: the Postgres store's database and fresh schemas in it.
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+    /// `TEST_DATABASE_URL`, or none, in which case Postgres tests skip. Under CI a missing URL
+    /// fails instead, so the tests can't silently stop running there.
+    pub fn postgres_url() -> Option<String> {
+        match std::env::var("TEST_DATABASE_URL") {
+            Ok(url) if !url.is_empty() => Some(url),
+            _ if std::env::var_os("CI").is_some() => {
+                panic!("TEST_DATABASE_URL is required under CI: the Postgres store's tests need it")
+            }
+            _ => None,
+        }
+    }
+    /// An agent name no other test uses, so its schema starts empty.
+    pub fn fresh_agent() -> String {
+        format!("test{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+    }
+    /// Drops an agent's schema once a test is done with it.
+    pub async fn drop_schema(url: &str, agent: &str) {
+        sqlx::any::install_default_drivers();
+        if let Ok(mut conn) = <sqlx::AnyConnection as sqlx::Connection>::connect(url).await {
+            let _ = conn
+                .execute(
+                    format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", schema_name(agent)).as_str(),
+                )
+                .await;
+        }
+    }
+    impl AgentStore {
+        /// Each table's columns, sorted, from the database's own catalog.
+        pub async fn columns(&self) -> BTreeMap<String, Vec<String>> {
+            let sql = match self.dialect {
+                Dialect::Sqlite => {
+                    "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%' AND m.name<>'_sqlx_migrations'"
+                }
+                Dialect::Postgres => {
+                    "SELECT table_name::text, column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name<>'_sqlx_migrations'"
+                }
+            };
+            let rows: Vec<(String, String)> =
+                sqlx::query_as(sql).fetch_all(&self.readers).await.unwrap();
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (table, column) in rows {
+                out.entry(table).or_default().push(column);
+            }
+            for columns in out.values_mut() {
+                columns.sort();
+            }
+            out
+        }
     }
 }

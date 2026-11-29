@@ -13,8 +13,11 @@ pub struct HostConfig {
     /// Unset: each agent's store keeps an ID of its own, as agent-pi does.
     pub instance_id: Option<String>,
     pub log_level: String,
-    /// Holds one `<agent>.sqlite` per agent, and remote sources' config cache.
+    /// Holds one `<agent>.sqlite` per agent on SQLite, and remote sources' config cache.
     pub storage_dir: PathBuf,
+    /// Where sessions are kept: each agent's own SQLite file, or a schema per agent in one
+    /// Postgres database that every replica of the pool shares.
+    pub storage: Storage,
     pub auth: AuthConfig,
     pub limits: HostLimits,
     pub retention: RetentionConfig,
@@ -23,6 +26,11 @@ pub struct HostConfig {
     pub sources: BTreeMap<String, SourceConfig>,
     pub agents: Vec<AgentLocation>,
     pub default_agent: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Storage {
+    Sqlite,
+    Postgres { url: String },
 }
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
@@ -185,13 +193,37 @@ pub fn load_host(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ho
     if instance_id.as_deref().is_some_and(|i| !identifier(i)) {
         return r.fail("instanceId", "must match [A-Za-z0-9_-]{1,64}");
     }
-    let storage = r.optional_object(top.get("storage"), "storage", &["kind", "dir"])?;
-    r.one_of(
+    let storage = r.optional_object(top.get("storage"), "storage", &["kind", "dir", "url"])?;
+    let kind = r.one_of(
         storage.get("kind"),
         "storage.kind",
-        &["sqlite"],
+        &["sqlite", "postgres"],
         Some("sqlite"),
     )?;
+    let url = r
+        .optional_string(storage.get("url"), "storage.url")?
+        .filter(|u| !u.is_empty());
+    let storage_kind = match (kind.as_str(), url) {
+        ("postgres", Some(url))
+            if url.starts_with("postgres://") || url.starts_with("postgresql://") =>
+        {
+            if instance_id.is_none() {
+                return r.fail(
+                    "instanceId",
+                    "is required with storage.kind postgres: every replica on one store needs its own name",
+                );
+            }
+            Storage::Postgres { url }
+        }
+        ("postgres", _) => {
+            return r.fail(
+                "storage.url",
+                "must be a postgres:// URL with storage.kind postgres",
+            );
+        }
+        (_, Some(_)) => return r.fail("storage.url", "is only for storage.kind postgres"),
+        _ => Storage::Sqlite,
+    };
     let storage_dir = dir.join(
         r.optional_string(storage.get("dir"), "storage.dir")?
             .unwrap_or_else(|| "data".into()),
@@ -270,6 +302,12 @@ pub fn load_host(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ho
     };
     let backup = match top.get("backup") {
         None => None,
+        Some(_) if storage_kind != Storage::Sqlite => {
+            return r.fail(
+                "backup",
+                "is for SQLite stores; back up the Postgres database instead",
+            );
+        }
         Some(_) => {
             let raw = r.optional_object(
                 top.get("backup"),
@@ -374,6 +412,7 @@ pub fn load_host(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ho
             Some("info"),
         )?,
         storage_dir,
+        storage: storage_kind,
         auth,
         limits,
         retention,

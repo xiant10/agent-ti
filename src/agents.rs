@@ -294,18 +294,33 @@ impl Agent {
             max_input_bytes: config.limits.max_input_chars * 4,
             restart_limit: config.durable.restart_limit,
         };
-        let store = AgentStore::open(&path, &name, limits)
+        let store = match &host.storage {
+            agent_ti_config::Storage::Sqlite => AgentStore::open(&path, &name, limits)
+                .await
+                .map_err(|e| match e {
+                    StoreError::Conflict => {
+                        format!("{}: another process owns this store", path.display())
+                    }
+                    StoreError::WrongAgent(owner) => format!(
+                        "{}: this is agent {owner:?}'s store, not {name:?}'s",
+                        path.display()
+                    ),
+                    e => format!("{}: {e:?}", path.display()),
+                })?,
+            agent_ti_config::Storage::Postgres { url } => AgentStore::open_postgres(
+                url, &name, limits,
+            )
             .await
-            .map_err(|e| match e {
-                StoreError::Conflict => {
-                    format!("{}: another process owns this store", path.display())
+            .map_err(|e| {
+                let schema = agent_ti_store::schema_name(&name);
+                match e {
+                    StoreError::WrongAgent(owner) => {
+                        format!("schema {schema}: this is agent {owner:?}'s store, not {name:?}'s")
+                    }
+                    e => format!("schema {schema}: {e:?}"),
                 }
-                StoreError::WrongAgent(owner) => format!(
-                    "{}: this is agent {owner:?}'s store, not {name:?}'s",
-                    path.display()
-                ),
-                e => format!("{}: {e:?}", path.display()),
-            })?;
+            })?,
+        };
         let hub = Arc::new(crate::events::Hub::default());
         let feed = hub.clone();
         store.on_commit(Box::new(move |events| feed.committed(events)));
