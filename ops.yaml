@@ -1,0 +1,16 @@
+# Where to look when agent-ti misbehaves: read by the t10-ops add-on
+# (the workspace's contracts/ops/). Names settings, never their values.
+workloads:
+  - name: agent-ti
+    summary: The Rust agent harness; holds each conversation, its prompts, tools and model calls.
+    optional: true
+    port: 18120
+    health: {live: /healthz, ready: /readyz}
+    logs: {format: text, ids: [session_id, turn_id, trace_id, tenant_id]}
+    depends_on: [ai-gateway-llm, auth-server]
+    profiles: [light, standard, full]
+    settings: [PORT, LLM_BASE_URL, CHAT_MODEL_ID, CHAT_MODEL_API, LLM_API_KEY, AUTH_URL, AUTH_CLIENT_SECRET, SESSIONS_URL, DEFAULT_AGENT]
+    playbooks: [session-turn-failed, model-calls-failing]
+    notes:
+      - Its agents come from the t10-agents image, copied by an init container before it starts.
+      - With two replicas or more it shares a Postgres store; a session's ID names its pool and replica.
