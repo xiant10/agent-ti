@@ -42,6 +42,8 @@ type Listing = (Option<Arc<Vec<ToolEntry>>>, Option<Instant>);
 struct Catalog {
     meta_tools: Arc<Vec<ToolEntry>>,
     servers: Vec<Listing>,
+    /// Grant servers that refused to list without a token: they list only for a person.
+    person_only: Vec<bool>,
     plugin_tools: Arc<Vec<ToolEntry>>,
 }
 pub struct Agent {
@@ -177,6 +179,19 @@ impl Agent {
     pub async fn load(host: &HostConfig, snapshot: Snapshot) -> Result<Self, String> {
         let config = load_agent(&snapshot, &process_env).map_err(|e| e.to_string())?;
         let name = config.agent.clone();
+        if host.auth.platform_only {
+            let tenants = [
+                ("tenantSkills", config.tenant_skills.is_some()),
+                ("tenantConnectors", config.tenant_connectors.is_some()),
+                ("tenantConfig", config.tenant_config.is_some()),
+                ("archive", config.archive.is_some()),
+            ];
+            if let Some((field, _)) = tenants.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "{name}: {field} serves tenants, and this host is platform-only (auth.platformOnly)"
+                ));
+            }
+        }
         if let Some(notice) = &snapshot.notice {
             tracing::warn!(agent = %name, "{notice}");
         }
@@ -475,6 +490,7 @@ impl Agent {
             accepting: AtomicBool::new(true),
             catalog: RwLock::new(Catalog {
                 meta_tools: meta,
+                person_only: vec![false; config.mcp_servers.len()],
                 servers,
                 plugin_tools: Arc::new(plugin_tools),
             }),
@@ -544,7 +560,7 @@ impl Agent {
             return;
         }
         let server = &self.config.mcp_servers[index];
-        match adapters::mcp_list(client, server).await {
+        match adapters::mcp_list(client, server, None).await {
             Ok(tools) => {
                 let entries = self.filter_and_validate_tools(index, server, tools);
                 tracing::info!(agent = %self.name, server = %server.name, tools = entries.len(), "re-listed MCP server on list_changed");
@@ -710,16 +726,29 @@ impl Agent {
         }
         due
     }
-    async fn list_servers(&self, due: Vec<usize>, client: &reqwest::Client) {
+    async fn list_servers(
+        &self,
+        due: Vec<usize>,
+        client: &reqwest::Client,
+        grant_token: Option<&str>,
+    ) {
         let listings = due.into_iter().map(|index| async move {
             let server = &self.config.mcp_servers[index];
-            match adapters::mcp_list(client, server).await {
+            match adapters::mcp_list(client, server, grant_token).await {
                 Ok(tools) => {
                     let entries = self.filter_and_validate_tools(index, server, tools);
                     tracing::info!(agent = %self.name, server = %server.name, tools = entries.len(), "MCP server listed");
                     self.catalog.write().unwrap().servers[index].0 = Some(Arc::new(entries));
                 }
                 Err(e) => {
+                    if grant_token.is_none()
+                        && matches!(server.auth, McpAuth::Grant { .. })
+                        && e.contains("HTTP 401")
+                    {
+                        self.catalog.write().unwrap().person_only[index] = true;
+                        tracing::info!(agent = %self.name, server = %server.name, "MCP server lists only for a person; listing it with the first session's grant");
+                        return;
+                    }
                     tracing::warn!(agent = %self.name, server = %server.name, error = %e, "MCP server unavailable; retrying later");
                 }
             }
@@ -730,7 +759,35 @@ impl Agent {
     /// later.
     pub async fn refresh_tools(&self, client: &reqwest::Client) {
         let due = self.due_servers();
-        self.list_servers(due, client).await;
+        self.list_servers(due, client, None).await;
+    }
+    /// Lists the grant servers not listed yet with this session's grant token. One that lists
+    /// its tools only for a person, as t10-ops does (it answers 401 without a token, which is
+    /// what starts an MCP client's sign-in), never lists at load, so a session lists it before
+    /// it pins tools and before each run. Only a server that answered 401 is listed here, so one
+    /// that is down never holds up a turn. The list is the agent's, the same for everyone; each
+    /// call still carries the grant of the run that makes it. A refused grant shows up later,
+    /// on the turn.
+    pub async fn list_grant_servers(&self, client: &reqwest::Client, session_id: &str) {
+        let unlisted: Vec<usize> = {
+            let catalog = self.catalog.read().unwrap();
+            self.config
+                .mcp_servers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| catalog.person_only[*i] && catalog.servers[*i].0.is_none())
+                .map(|(i, _)| i)
+                .collect()
+        };
+        if unlisted.is_empty() {
+            return;
+        }
+        let Some(ref broker) = self.grants else {
+            return;
+        };
+        if let Ok(token) = broker.token(&self.store, session_id).await {
+            self.list_servers(unlisted, client, Some(&token)).await;
+        }
     }
     /// [`refresh_tools`](Self::refresh_tools) off the run's path, as agent-pi connects servers in
     /// the background: a server that is down never holds up a turn, and its tools are offered
@@ -741,7 +798,7 @@ impl Agent {
             return;
         }
         let (agent, client) = (self.clone(), client.clone());
-        tokio::spawn(async move { agent.list_servers(due, &client).await });
+        tokio::spawn(async move { agent.list_servers(due, &client, None).await });
     }
     /// The MCP server a tool the model called belongs to, by its offered name, as an archive
     /// record names it: a server in the config, or `agent-ti` for the harness's own tools.

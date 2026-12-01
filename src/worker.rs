@@ -564,6 +564,9 @@ impl Journal {
                 crate::grants::GrantError::Unavailable(e) => {
                     ToolOutcome::error(format!("the auth service is unavailable: {e}"))
                 }
+                crate::grants::GrantError::Refused(code) => ToolOutcome::error(format!(
+                    "The person can't give this agent access now ({code}); stop and tell them."
+                )),
             })
     }
     /// What `load_skill` adds for a skill's flow: a deterministic flow given a query runs now and
@@ -1334,6 +1337,9 @@ async fn run(
         Some(history) => history,
         None => agent.store.history_at(&work, head).await.map_err(error)?,
     };
+    agent
+        .list_grant_servers(&host.client, &work.session_id)
+        .await;
     agent.refresh_tools_later(&host.client);
     let session_tools = agent
         .store

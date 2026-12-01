@@ -39,6 +39,10 @@ pub enum GrantError {
     Stopped,
     #[error("the auth service is unavailable: {0}")]
     Unavailable(String),
+    /// The person may not give this grant now: `forbidden` (not allowed at all) or `mfa_needed`
+    /// (a platform grant needs a second factor from the last 15 minutes).
+    #[error("the auth service refused the grant: {0}")]
+    Refused(String),
 }
 
 #[derive(Clone, Debug)]
@@ -517,6 +521,9 @@ impl GrantBroker {
             }
             if error_code == "invalid_grant" {
                 return Err(GrantError::Stopped);
+            }
+            if status.as_u16() == 403 && matches!(error_code, "forbidden" | "mfa_needed") {
+                return Err(GrantError::Refused(error_code.to_string()));
             }
             return Err(GrantError::Unavailable(format!(
                 "the auth service refused the request: {}",

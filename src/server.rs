@@ -519,6 +519,13 @@ async fn prompt(
         crate::grants::GrantError::Expired => fail(StatusCode::UNAUTHORIZED, "grant expired"),
         crate::grants::GrantError::Stopped => fail(StatusCode::FORBIDDEN, "grant stopped"),
         crate::grants::GrantError::Unavailable(m) => fail(StatusCode::SERVICE_UNAVAILABLE, &m),
+        crate::grants::GrantError::Refused(code) => fail(
+            StatusCode::FORBIDDEN,
+            &match code.as_str() {
+                "mfa_needed" => "mfa_needed: prove a second factor, then send again".to_string(),
+                _ => format!("{code}: you may not give this agent access"),
+            },
+        ),
     })?;
     let when_busy = match when_busy_override {
         Some(wb) => Some(wb.to_string()),
@@ -642,6 +649,7 @@ async fn prompt(
         if prof.speech {
             agent.hub.speak(session_id, session_state.high_water);
         }
+        agent.list_grant_servers(&host.client, session_id).await;
         let pinned = agent.pinned_tools(&s.tenant_id, prof).await;
         let policy = agent_ti_store::ActivationPolicy {
             pinned,
@@ -1044,6 +1052,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                             }
                         }
                         if let Some(profile_cfg) = agent.config.profiles.get(&session.profile) {
+                            agent.list_grant_servers(&host.client, &id).await;
                             let pinned = agent.pinned_tools(&s.tenant_id, profile_cfg).await;
                             let policy = agent_ti_store::ActivationPolicy {
                                 pinned: pinned.clone(),

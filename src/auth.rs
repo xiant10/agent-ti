@@ -116,6 +116,12 @@ impl Auth {
         let text = |name: &str| claims[name].as_str().map(str::to_owned);
         let user_id = text(&self.config.user_claim).ok_or(AuthError)?;
         let tenant_id = match &self.config.tenant_claim {
+            // A platform admin's own token names no tenant. Any token that does is a tenant's,
+            // and never reaches a platform-only host.
+            Some(claim) if self.config.platform_only => match text(claim) {
+                Some(t) if !t.is_empty() => return Err(AuthError),
+                _ => agent_ti_config::PLATFORM_TENANT.into(),
+            },
             Some(claim) => text(claim).ok_or(AuthError)?,
             None => "default".into(),
         };

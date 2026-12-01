@@ -44,7 +44,13 @@ pub struct AuthConfig {
     pub tenant_claim: Option<String>,
     pub name_claim: Option<String>,
     pub clock_tolerance_sec: u64,
+    /// Admit only tokens with no tenant claim, a platform admin's own, as tenant `platform`, and
+    /// refuse every tenant's token: the SRE agent's host, which only platform admins reach.
+    pub platform_only: bool,
 }
+
+/// The tenant a platform-only host runs every caller in, which auth-server reserves.
+pub const PLATFORM_TENANT: &str = "platform";
 #[derive(Clone, Debug)]
 pub struct HostLimits {
     pub max_body_bytes: usize,
@@ -118,6 +124,7 @@ const AUTH: &[&str] = &[
     "requiredScopes",
     "userClaim",
     "tenantClaim",
+    "platformOnly",
     "nameClaim",
     "clockToleranceSec",
 ];
@@ -256,7 +263,14 @@ pub fn load_host(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ho
         tenant_claim: r.optional_string(a.get("tenantClaim"), "auth.tenantClaim")?,
         name_claim: r.optional_string(a.get("nameClaim"), "auth.nameClaim")?,
         clock_tolerance_sec: r.count(a.get("clockToleranceSec"), "auth.clockToleranceSec", 60)?,
+        platform_only: r.boolean(a.get("platformOnly"), "auth.platformOnly", false)?,
     };
+    if auth.platform_only && auth.tenant_claim.is_none() {
+        return r.fail(
+            "auth.platformOnly",
+            "needs tenantClaim, so a tenant's token can be told apart and refused",
+        );
+    }
     if auth.issuer.is_empty() || auth.audience.is_empty() {
         return r.fail("auth", "needs issuer and audience");
     }

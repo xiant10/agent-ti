@@ -706,8 +706,9 @@ impl McpClient<'_> {
 pub async fn mcp_list(
     client: &reqwest::Client,
     server: &McpServerConfig,
+    grant_token: Option<&str>,
 ) -> Result<Vec<McpTool>, String> {
-    let mut c = McpClient::open(client, server, Duration::from_secs(10), None).await?;
+    let mut c = McpClient::open(client, server, Duration::from_secs(10), grant_token).await?;
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for page in 0..20 {
