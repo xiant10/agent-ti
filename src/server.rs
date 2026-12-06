@@ -250,11 +250,15 @@ fn capabilities(agent: &Agent) -> Vec<&'static str> {
 }
 fn session_value(agent: &Agent, s: Session) -> Value {
     let parked = s.parked;
-    // `images` follows this session's profile, which may not be the default.
+    // `images` follows this session's profile, which may not be the default; otherwise the list
+    // is the manifest's, in its order.
     let mut caps = capabilities(agent);
-    caps.retain(|c| *c != "images");
-    if reads_images(agent, &s.profile) {
-        caps.push("images");
+    let reads = reads_images(agent, &s.profile);
+    if reads != reads_images(agent, &agent.config.default_profile) {
+        caps.retain(|c| *c != "images");
+        if reads {
+            caps.push("images");
+        }
     }
     let mut v = serde_json::to_value(s).unwrap();
     v["capabilities"] = json!(caps);
