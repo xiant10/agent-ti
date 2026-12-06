@@ -84,9 +84,18 @@ pub fn body(
                 }
             }
             "user" => {
+                let mut blocks = vec![];
                 if !m.content.is_empty() {
-                    push("user", vec![json!({"type": "text", "text": m.content})]);
+                    blocks.push(json!({"type": "text", "text": m.content}));
                 }
+                // Text first, then the images in the order given. Only images whose bytes the
+                // request carries go; the window (`crate::images`) left the rest as notes.
+                for image in &m.images {
+                    if let Some(data) = &image.data {
+                        blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": image.mime_type, "data": data}}));
+                    }
+                }
+                push("user", blocks);
             }
             "assistant" => {
                 let mut blocks = vec![];

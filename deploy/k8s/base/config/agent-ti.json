@@ -13,7 +13,7 @@
     "tenantClaim": "tid"
   },
   "limits": {
-    "maxBodyBytes": "${MAX_BODY_BYTES:-1000000}",
+    "maxBodyBytes": "${MAX_BODY_BYTES:-32000000}",
     "maxConcurrentRuns": "${MAX_RUNS:-200}",
     "maxConcurrentRunsPerTenant": "${MAX_RUNS_PER_TENANT:-100}",
     "maxStreams": 2000

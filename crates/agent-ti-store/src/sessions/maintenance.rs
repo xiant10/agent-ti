@@ -4,7 +4,8 @@ use super::*;
 
 const PRUNE_BATCH: i64 = 100;
 /// Tables a session's rows live in, children before what they refer to.
-pub(super) const SESSION_TABLES: [&str; 12] = [
+pub(super) const SESSION_TABLES: [&str; 13] = [
+    "session_images",
     "task_messages",
     "tasks",
     "steps",

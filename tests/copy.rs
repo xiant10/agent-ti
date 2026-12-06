@@ -58,6 +58,7 @@ async fn a_sqlite_store_moves_into_postgres_and_reads_back_the_same() {
                 traceparent: None,
                 reply: None,
                 when_busy: None,
+                images: vec![],
             })
             .await
             .unwrap();
@@ -167,6 +168,7 @@ async fn a_sqlite_store_moves_into_postgres_and_reads_back_the_same() {
             traceparent: None,
             reply: None,
             when_busy: None,
+            images: vec![],
         })
         .await
         .unwrap();

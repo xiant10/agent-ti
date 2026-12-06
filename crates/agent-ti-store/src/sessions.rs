@@ -158,7 +158,7 @@ async fn message(
         .bind(seq)
         .bind(command_id)
         .bind(position)
-        .bind(encode(m)?)
+        .bind(encode(&without_image_data(m))?)
         .bind(now_ms())
         .execute(&mut **tx)
         .await
@@ -181,11 +181,41 @@ async fn reply_events(
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
 }
-fn user_message(input: &str, reply: Option<&Reply>) -> Message {
+fn user_message(input: &str, reply: Option<&Reply>, images: Vec<ImageRef>) -> Message {
     Message {
         source: reply.map(|r| r.source.clone()),
+        images,
         ..Message::text("user", input)
     }
+}
+/// A message as stored: its images by reference, never their bytes, which a model request carries.
+fn without_image_data(m: &Message) -> std::borrow::Cow<'_, Message> {
+    if m.images.iter().all(|i| i.data.is_none()) {
+        return std::borrow::Cow::Borrowed(m);
+    }
+    let mut owned = m.clone();
+    for image in &mut owned.images {
+        image.data = None;
+    }
+    std::borrow::Cow::Owned(owned)
+}
+/// A command's images, in the order its prompt gave them.
+async fn command_images(
+    tx: &mut Transaction<'_, Any>,
+    s: &UserScope,
+    session_id: &str,
+    command_id: &str,
+) -> StoreResult<Vec<ImageRef>> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT image_id,mime_type FROM session_images WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4 ORDER BY position")
+        .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(command_id).fetch_all(&mut **tx).await.map_err(db)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, mime_type)| ImageRef {
+            id,
+            mime_type,
+            data: None,
+        })
+        .collect())
 }
 
 impl AgentStore {
@@ -575,13 +605,15 @@ impl AgentStore {
     pub async fn admit(&self, r: Submit) -> StoreResult<Admission> {
         if !key(&r.request_key)
             || !key(&r.turn_id)
-            || r.input.is_empty()
+            || (r.input.is_empty() && r.images.is_empty())
             || r.input.len() > self.limits.max_input_bytes
         {
             return Err(StoreError::Invalid);
         }
-        let _guard =
-            self.write_guard(r.input.len() + r.reply.as_ref().map_or(0, |p| p.text.len()) + 4096)?;
+        let images: usize = r.images.iter().map(|i| i.data.len()).sum();
+        let _guard = self.write_guard(
+            r.input.len() + images + r.reply.as_ref().map_or(0, |p| p.text.len()) + 4096,
+        )?;
         let mut conn = self.begin().await?;
         let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
         let mut out = Committed::new();
@@ -641,15 +673,23 @@ impl AgentStore {
             .bind(self.replica_name())
             .bind(now_ms())
             .fetch_one(&mut *tx).await.map_err(db)?;
+        for (position, image) in r.images.iter().enumerate() {
+            sqlx::query("INSERT INTO session_images(tenant_id,agent_id,session_id,image_id,command_id,position,mime_type,data,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                .bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id)
+                .bind(uuid::Uuid::new_v4().simple().to_string()).bind(&command).bind(position as i64)
+                .bind(&image.mime_type).bind(&image.data).bind(now_ms())
+                .execute(&mut *tx).await.map_err(db)?;
+        }
         event(&mut tx, &mut out,&r.scope,&r.session_id,json!({"type":"submission","submissionId":ordinal,"turnId":r.turn_id,"status":"accepted"})).await?;
         if let (true, Some(reply)) = (placed, &r.reply) {
+            let images = command_images(&mut tx, &r.scope, &r.session_id, &command).await?;
             message(
                 &mut tx,
                 &r.scope,
                 &r.session_id,
                 &command,
                 0,
-                &user_message(&r.input, Some(reply)),
+                &user_message(&r.input, Some(reply), images),
             )
             .await?;
             let answer = Message {
@@ -753,6 +793,40 @@ impl AgentStore {
         tx.commit().await.map_err(db)?;
         Ok(rows)
     }
+    /// One image of a session the scope owns, as `(mime_type, base64)`; None for any other ID.
+    pub async fn image(
+        &self,
+        s: &UserScope,
+        session_id: &str,
+        image_id: &str,
+    ) -> StoreResult<Option<(String, String)>> {
+        let mut conn = self.read().await?;
+        sqlx::query_as("SELECT i.mime_type,i.data FROM session_images i JOIN sessions s ON s.tenant_id=i.tenant_id AND s.agent_id=i.agent_id AND s.session_id=i.session_id WHERE i.tenant_id=$1 AND i.agent_id=$2 AND i.session_id=$3 AND i.image_id=$4 AND s.owner_user_id=$5")
+            .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(image_id).bind(&s.user_id)
+            .fetch_optional(&mut *conn).await.map_err(db)
+    }
+    /// The bytes of `ids`, images of one session, for a model request: ID to `(mime_type, base64)`.
+    pub async fn images_for_model(
+        &self,
+        s: &UserScope,
+        session_id: &str,
+        ids: &[String],
+    ) -> StoreResult<BTreeMap<String, (String, String)>> {
+        let mut out = BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut conn = self.read().await?;
+        for id in ids {
+            let row: Option<(String, String)> = sqlx::query_as("SELECT mime_type,data FROM session_images WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND image_id=$4")
+                .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(id)
+                .fetch_optional(&mut *conn).await.map_err(db)?;
+            if let Some(row) = row {
+                out.insert(id.clone(), row);
+            }
+        }
+        Ok(out)
+    }
     /// Finds any queued commands with when_busy='steer' for this session, marks them completed,
     /// writes their user message to the messages table, and returns them for the running turn.
     pub async fn claim_steered(&self, s: &UserScope, id: &str) -> StoreResult<Vec<Message>> {
@@ -770,7 +844,8 @@ impl AgentStore {
             sqlx::query("UPDATE commands SET status='completed' WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(id).bind(&cmd_id)
                 .execute(&mut *tx).await.map_err(db)?;
-            let msg = Message::text("user", &input);
+            let images = command_images(&mut tx, s, id, &cmd_id).await?;
+            let msg = user_message(&input, None, images);
             message(&mut tx, s, id, &cmd_id, 0, &msg).await?;
             event(&mut tx, &mut out, s, id, json!({"type":"run.finished","turnId":turn_id,"runId":cmd_id,"status":"completed","usage":{}})).await?;
             messages.push(msg);
@@ -1078,13 +1153,14 @@ impl AgentStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        let images = command_images(&mut tx, &w.scope, &w.session_id, &w.command_id).await?;
         message(
             &mut tx,
             &w.scope,
             &w.session_id,
             &w.command_id,
             0,
-            &user_message(&w.input, w.reply.as_ref()),
+            &user_message(&w.input, w.reply.as_ref(), images),
         )
         .await?;
         if w.reply.is_none() {

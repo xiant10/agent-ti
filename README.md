@@ -12,6 +12,7 @@ Design (the target):
 
 - [Design](docs/design.md): how agent-ti follows agent-pi, where and why it differs
 - [Configuration](docs/configuration.md): config sources (local files or a remote API), the host file and agent-pi's `agent.json`
+- [API](docs/api.md): what differs from agent-pi's protocol: several agents per process, greeting, and images in prompts (`images`, `session.image`)
 - [Plugins](docs/plugins.md): agent-pi's hooks in Rust, replay rules
 - [Storage and recovery](docs/storage.md): the SQLite journal that replaces pi-durable
 

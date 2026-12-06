@@ -37,6 +37,7 @@ All keyed by `(tenant_id, agent_id, session_id, …)`, with composite foreign ke
 | `messages` | The transcript: ordered model-visible messages per command. An assistant reply from an `anthropic-messages` model also keeps its thinking blocks (text and signature), under the session's own retention, because Claude needs them back within a turn; they reach no client beyond the thinking events it already got |
 | `tasks` | agent-pi's `app.tasks`: a session's background tasks, their status, child, pending inputs, deadlines' clocks and last report |
 | `task_messages` | Inputs to a task's child and reports to its parent, each with the request key that dedupes its submission, and how far the supervisor has moved it |
+| `session_images` | A prompt's images, base64, by a random `image_id`, with the command that brought them. A user message's payload names them (`images: [{id, mime_type}]`), never their bytes, which join a model request only. Removed with the session |
 | `compactions` | pi-durable's compaction entries: a summary of a session's messages before `head`, the first message kept. Model requests start from the newest; messages stay |
 | `events` | Client events in order, the source for SSE replay and snapshots |
 | `cancel_keys` | Idempotent cancellation |

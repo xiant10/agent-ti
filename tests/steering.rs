@@ -52,6 +52,7 @@ fn submit_prompt(
         traceparent: None,
         reply: None,
         when_busy: when_busy.map(str::to_owned),
+        images: vec![],
     }
 }
 
@@ -172,6 +173,7 @@ async fn places_a_steer_after_the_current_tool_round() {
                 is_error: false,
                 source: None,
                 thinking: vec![],
+                images: vec![],
             },
             input_tokens: 10,
             output_tokens: 5,

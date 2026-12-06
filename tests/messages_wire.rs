@@ -280,6 +280,7 @@ async fn run(replies: Vec<(StatusCode, String)>, max_retries: u32, thinking_leve
         context_window: None,
         max_output_tokens: None,
         identity_headers: [("sessionId".to_owned(), "X-Session-ID".to_owned())].into(),
+        images: false,
     };
     let retry = Retry {
         max_retries,
@@ -468,6 +469,7 @@ async fn a_session_moved_to_chat_completions_sends_no_thinking() {
         context_window: None,
         max_output_tokens: None,
         identity_headers: Default::default(),
+        images: false,
     };
     let retry = Retry {
         max_retries: 0,
@@ -528,4 +530,33 @@ fn a_short_call_leaves_room_for_thinking_on_the_messages_wire() {
         (60 + SHORT_CALL_THINKING_TOKENS, "minimal")
     );
     assert_eq!(short_call(Api::ChatCompletions, 60), (60, "off"));
+}
+
+#[test]
+fn a_user_image_is_a_base64_block_after_the_text() {
+    let user = Message {
+        images: vec![agent_ti_core::ImageRef {
+            id: "i1".into(),
+            mime_type: "image/png".into(),
+            data: Some("iVBORw0K".into()),
+        }],
+        ..Message::text("user", "What does this say?")
+    };
+    let body = messages_wire::body(
+        "claude-haiku-5-5",
+        &request(vec![Message::text("system", "You are Ti."), user], false),
+        "off",
+        None,
+    );
+    let content = &body["messages"][0]["content"];
+    assert_eq!(
+        content[0],
+        json!({"type": "text", "text": "What does this say?"})
+    );
+    // The image is the last block, so the prompt-cache breakpoint may sit on it too.
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(
+        content[1]["source"],
+        json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0K"})
+    );
 }

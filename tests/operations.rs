@@ -51,6 +51,7 @@ fn submit(s: &UserScope, id: &str, key: &str) -> Submit {
         traceparent: None,
         reply: None,
         when_busy: None,
+        images: vec![],
     }
 }
 fn done(tokens: (u64, u64)) -> Completion {

@@ -145,6 +145,7 @@ pub async fn run_child(
         traceparent: parent.traceparent.clone(),
         reply: None,
         when_busy: None,
+        images: vec![],
     };
     if let Err(e) = agent.store.admit(submit).await {
         return ToolOutcome::error(format!("The {label} could not start: {e:?}"));

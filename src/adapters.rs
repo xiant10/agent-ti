@@ -30,6 +30,23 @@ pub async fn bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8
 }
 fn model_message(m: &Message) -> Value {
     let mut value = json!({"role":m.role,"content":m.content});
+    // A user message with images is content parts: its text, then each image as a data URL.
+    let images: Vec<Value> = m
+        .images
+        .iter()
+        .filter_map(|i| {
+            let data = i.data.as_ref()?;
+            Some(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}", i.mime_type)}}))
+        })
+        .collect();
+    if m.role == "user" && !images.is_empty() {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !m.content.is_empty() {
+            parts.push(json!({"type":"text","text":m.content}));
+        }
+        parts.extend(images);
+        value["content"] = Value::Array(parts);
+    }
     if let Some(id) = &m.tool_call_id {
         value["tool_call_id"] = json!(id);
     }
@@ -286,7 +303,12 @@ async fn model_attempt(
                 "context overflow",
             ));
         }
-        let detail = format!("{status}: {}", body.chars().take(200).collect::<String>());
+        let mut detail = format!("{status}: {}", body.chars().take(200).collect::<String>());
+        // A model that can't read an image, or one it can't read, says so in a 400: the run ends
+        // with that, never retried, so the person knows to resend without it.
+        if status == reqwest::StatusCode::BAD_REQUEST && body.to_lowercase().contains("image") {
+            detail = format!("the model couldn't read an image ({detail})");
+        }
         return Err(if retryable_status(status) {
             Failure {
                 after,

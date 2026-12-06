@@ -50,6 +50,7 @@ fn submit(user: &str, id: &str, key: &str) -> Submit {
         traceparent: None,
         reply: None,
         when_busy: None,
+        images: vec![],
     }
 }
 /// An input, admitted and claimed, which is when the store writes the user's message.

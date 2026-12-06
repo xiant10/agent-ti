@@ -59,6 +59,19 @@ pub struct Message {
     /// Never sent over Chat Completions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thinking: Vec<ThinkingBlock>,
+    /// A user message's images, in the order given. The bytes live beside the session; a model
+    /// request carries them as `ImageData`, filled in when the request is built.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+/// One image of a user message: its ID in the session's store and its media type. `data`, the
+/// base64 bytes, is filled in only for a model request and never stored with the message.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ImageRef {
+    pub id: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 /// One thinking block of a Messages reply: its text and signature, or a redacted block's data.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -77,6 +90,7 @@ impl Message {
             is_error: false,
             source: None,
             thinking: vec![],
+            images: vec![],
         }
     }
     pub fn tool(call_id: &str, outcome: ToolOutcome) -> Self {
@@ -95,6 +109,7 @@ impl Message {
             is_error: false,
             source: Some(source.into()),
             thinking: vec![],
+            images: vec![],
         }
     }
 }

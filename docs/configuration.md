@@ -93,7 +93,7 @@ Tenant skills and connectors are not config sources. Skills are per-tenant data 
     "tenantClaim": "${JWT_TENANT_CLAIM:-tid}"
   },
   "limits": {
-    "maxBodyBytes": "${MAX_BODY_BYTES:-16000000}",
+    "maxBodyBytes": "${MAX_BODY_BYTES:-32000000}",
     "maxConcurrentRuns": "${MAX_RUNS:-200}",
     "maxConcurrentRunsPerTenant": "${MAX_RUNS_PER_TENANT:-100}",
     "maxQueuedPerTenant": 1024,
@@ -163,6 +163,7 @@ Field meanings are agent-pi's (see its [developer guide](../../agent-pi/docs/gui
 | `durable.compaction`, `durable.retry`, `durable.restartLimit`, `durable.stream.timeoutMs` | agent-pi's meaning, applied by agent-ti's own journal and loop |
 | `durable.stream.cacheRetention` | The prompt-cache hint. On an `anthropic-messages` entry it sets `cache_control` on the last system block, the last tool and the newest message: `short` (the default) is ephemeral, `long` asks for an hour, `none` sends none. Chat Completions has nowhere to send it |
 | `models.<name>.api` | `chat-completions` (the default) calls `{baseUrl}/chat/completions`; `anthropic-messages` calls `{baseUrl}/messages`, the gateway's Anthropic Messages route, with the same key and identity headers plus `anthropic-version`, for Claude with nothing lost: tools as `tool_use` and `tool_result` blocks, thinking levels as adaptive thinking with an effort (`off` sends none), signed thinking kept and sent back within a turn, and cache usage counted in input tokens. Give the entry the same `baseUrl` as its Chat Completions entries. `responses` is refused, and so are providers other than `openai-compatible` |
+| `models.<name>.input` | pi's meaning: `["text", "image"]` says the model reads images. A session whose profile's model says so reports `images` and takes image parts in its prompts ([api.md](api.md#images)); without it, image parts are refused. Only `text` and `image` are accepted |
 | `limits.maxToolRounds` | agent-ti only; agent-pi ignores it. The last round sends the tools with `tool_choice: "none"` and a line asking for an answer, so a turn that runs out of rounds still replies; only a model that calls a tool anyway ends with `ToolRoundLimit` |
 | `tenantConfig` | agent-ti only so far: `{ "url", "keepTools" }`. Each turn reads the tenant's customization of the agent from `t10-agent-control`'s `GET /v1/runtime/config`, for the session's tenant and owner, and pins it with the turn's skills, so the turn and its children see one version. Fresh for 10 seconds, woken early by the skills' change feed, and kept with no time limit while control is out of reach; a tenant never read runs the agent as shipped. It needs `grants`, for the runtime's service account. See [`t10-agent-control/docs/tenant-agents.md`](../../t10-agent-control/docs/tenant-agents.md) |
 | `archive` | `{ "url", "authUrl", "clientId", "clientSecret", "feedSeconds" (5), "retryMaxSeconds" (30), "backlogLimit" (10,000) }`: ships every session's neutral record to t10-sessions and applies its lifecycle feed, as the workspace's `contracts/sessions/` says, with this runtime's own `client_credentials` token from `authUrl`. An empty `url` turns it off. The manifest then lists `archive` and reports `archive.lag_records` and `lag_seconds`; past `backlogLimit` waiting records `/readyz` answers 503 while sessions keep running. See [storage.md](storage.md#the-session-archive) |

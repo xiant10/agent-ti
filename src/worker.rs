@@ -1153,11 +1153,21 @@ impl ExecutionHooks for Journal {
     }
     fn post_tools(&self) -> BoxFuture<'_, Result<Vec<Message>, ExecutionError>> {
         Box::pin(async move {
-            self.agent
+            let mut steered = self
+                .agent
                 .store
                 .claim_steered(&self.work.scope, &self.work.session_id)
                 .await
-                .map_err(error)
+                .map_err(error)?;
+            crate::images::fill(
+                &self.agent,
+                &self.work.scope,
+                &self.work.session_id,
+                &mut steered,
+            )
+            .await
+            .map_err(error)?;
+            Ok(steered)
         })
     }
     fn current_tools(&self) -> BoxFuture<'_, Result<Option<Vec<ToolDescriptor>>, ExecutionError>> {
@@ -1333,10 +1343,13 @@ async fn run(
             (head, read)
         }
     };
-    let history = match read {
+    let mut history = match read {
         Some(history) => history,
         None => agent.store.history_at(&work, head).await.map_err(error)?,
     };
+    crate::images::prepare(&agent, &work.scope, &work.session_id, &mut history)
+        .await
+        .map_err(error)?;
     agent
         .list_grant_servers(&host.client, &work.session_id)
         .await;

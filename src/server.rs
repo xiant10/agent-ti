@@ -224,9 +224,22 @@ fn named_changes(params: &Value, current: &Value) -> Result<Option<Value>, &'sta
 }
 /// agent-pi's limit on a title.
 const MAX_TITLE_CHARS: usize = 200;
-/// What an agent's sessions support: every session's, and `archive` when it ships to one.
+/// Whether a profile's model reads images: its entry's `input` lists `image`.
+pub(crate) fn reads_images(agent: &Agent, profile: &str) -> bool {
+    agent
+        .config
+        .profiles
+        .get(profile)
+        .and_then(|p| agent.config.models.get(&p.model))
+        .is_some_and(|m| m.images)
+}
+/// What an agent's sessions support: every session's, `archive` when it ships to one, and
+/// `images` when its default profile's model reads them.
 fn capabilities(agent: &Agent) -> Vec<&'static str> {
     let mut out = CAPABILITIES.to_vec();
+    if reads_images(agent, &agent.config.default_profile) {
+        out.push("images");
+    }
     if agent.archive.is_some() {
         out.push("archive");
     }
@@ -237,8 +250,14 @@ fn capabilities(agent: &Agent) -> Vec<&'static str> {
 }
 fn session_value(agent: &Agent, s: Session) -> Value {
     let parked = s.parked;
+    // `images` follows this session's profile, which may not be the default.
+    let mut caps = capabilities(agent);
+    caps.retain(|c| *c != "images");
+    if reads_images(agent, &s.profile) {
+        caps.push("images");
+    }
     let mut v = serde_json::to_value(s).unwrap();
-    v["capabilities"] = json!(capabilities(agent));
+    v["capabilities"] = json!(caps);
     v["tasks"] = json!([]);
     v["usage"] = json!({});
     v["parked"] = json!(parked);
@@ -394,22 +413,63 @@ struct Rpc {
 }
 /// Workbench sends text-only content blocks as well as strings. Unsupported
 /// attachments fail explicitly rather than losing part of the user's input.
-fn text_input(value: &Value) -> Result<String, &'static str> {
+/// Images one message may carry, and each one's size once decoded: Anthropic's limit, the
+/// strictest of the providers t10 ships.
+pub(crate) const MAX_IMAGES: usize = 4;
+pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// A prompt's text and images, as agent-pi takes them: a string, or text and image parts.
+fn prompt_input(value: &Value) -> Result<(String, Vec<NewImage>), String> {
+    use base64::Engine;
     if let Some(text) = value.as_str() {
-        return Ok(text.into());
+        return Ok((text.into(), vec![]));
     }
     let parts = value
         .as_array()
         .filter(|p| !p.is_empty() && p.len() <= 128)
         .ok_or("input must be text")?;
     let mut text = String::new();
+    let mut images = Vec::new();
     for part in parts {
-        if part["type"] != "text" {
-            return Err("this agent supports text messages only");
+        match part["type"].as_str() {
+            Some("text") => text.push_str(part["text"].as_str().ok_or("invalid text block")?),
+            Some("image") => {
+                let mime_type = part["mimeType"].as_str().unwrap_or_default();
+                if !IMAGE_TYPES.contains(&mime_type) {
+                    return Err(format!(
+                        "an image must be one of {}",
+                        IMAGE_TYPES.join(", ")
+                    ));
+                }
+                let data = part["data"].as_str().ok_or("an image needs base64 data")?;
+                // The decoded size, from the encoded length, before decoding anything large.
+                if data.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+                    return Err(format!(
+                        "an image may be at most {} MB",
+                        MAX_IMAGE_BYTES >> 20
+                    ));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| "an image's data must be base64")?;
+                if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+                    return Err(format!(
+                        "an image may be at most {} MB",
+                        MAX_IMAGE_BYTES >> 20
+                    ));
+                }
+                images.push(NewImage {
+                    mime_type: mime_type.into(),
+                    data: data.into(),
+                });
+                if images.len() > MAX_IMAGES {
+                    return Err(format!("a message may carry at most {MAX_IMAGES} images"));
+                }
+            }
+            _ => return Err("input parts are text or image".into()),
         }
-        text.push_str(part["text"].as_str().ok_or("invalid text block")?);
     }
-    Ok(text)
+    Ok((text, images))
 }
 async fn rpc_default(State(host): State<Arc<Host>>, headers: HeaderMap, body: Bytes) -> Response {
     rpc(host, None, headers, body).await
@@ -542,7 +602,11 @@ async fn prompt(
             "whenBusy must be followUp, steer, or reject",
         ));
     }
-    let input = text_input(&params["input"]).map_err(|m| fail(StatusCode::BAD_REQUEST, m))?;
+    let (input, images) =
+        prompt_input(&params["input"]).map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?;
+    if input.is_empty() && images.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "input is empty"));
+    }
     if input.chars().count() > agent.config.limits.max_input_chars {
         return Err(fail(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -565,10 +629,19 @@ async fn prompt(
     let Some(key) = params["requestId"].as_str() else {
         return Err(fail(StatusCode::BAD_REQUEST, "requestId required"));
     };
-    let fingerprint = match &note {
-        None => digest(&json!({"kind":"prompt","input":input})),
-        Some(note) => digest(&json!({"kind":"prompt","input":input,"note":note})),
-    };
+    let mut fingerprinted = json!({"kind":"prompt","input":input});
+    if let Some(note) = &note {
+        fingerprinted["note"] = json!(note);
+    }
+    if !images.is_empty() {
+        fingerprinted["images"] = json!(
+            images
+                .iter()
+                .map(|i| format!("{}:{}", i.mime_type, digest(&json!(i.data))))
+                .collect::<Vec<_>>()
+        );
+    }
+    let fingerprint = digest(&fingerprinted);
     if let Some(prior) = agent
         .store
         .prior(&s, session_id, key)
@@ -634,6 +707,12 @@ async fn prompt(
         }
     }
     let (session_state, turn_skills, turn_config) = looked_up.map_err(storage)?;
+    if !images.is_empty() && !reads_images(agent, &session_state.session.profile) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "this agent's model doesn't read images",
+        ));
+    }
     agent
         .turn_pins
         .pin(session_id, turn_skills.clone(), turn_config.clone())
@@ -743,6 +822,7 @@ async fn prompt(
         traceparent,
         reply,
         when_busy,
+        images,
     };
     let admission = agent.store.admit(submit).await.map_err(storage)?;
     if let (Some(r), true, false) = (&admission.reply, admission.placed, admission.duplicate) {
@@ -962,8 +1042,13 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             // A child session can be read, never driven: its parent's tool call owns it.
             Ok(state)
                 if state.session.parent.is_some()
-                    && !["session.get", "session.messages", "session.tool"]
-                        .contains(&r.method.as_str()) =>
+                    && ![
+                        "session.get",
+                        "session.messages",
+                        "session.tool",
+                        "session.image",
+                    ]
+                    .contains(&r.method.as_str()) =>
             {
                 return storage(StoreError::NotFound);
             }
@@ -1139,6 +1224,18 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             },
             Err(e) => Err(e),
         },
+        // One image of a user message, by the ID its transcript gives: who reads the session reads it.
+        "session.image" => {
+            let image_id = match r.params.get("imageId") {
+                Some(Value::String(id)) if !id.is_empty() && id.len() <= 64 => id.as_str(),
+                _ => return fail(StatusCode::BAD_REQUEST, "imageId must be a non-empty string"),
+            };
+            match agent.store.image(&s, &session_id, image_id).await {
+                Ok(Some((mime_type, data))) => Ok(json!({"mimeType": mime_type, "data": data})),
+                Ok(None) => return storage(StoreError::NotFound),
+                Err(e) => return storage(e),
+            }
+        }
         "session.tool" => {
             let call_id = match r.params.get("callId") {
                 Some(Value::String(s)) if !s.is_empty() && s.len() <= 1000 => s.as_str(),
@@ -1199,6 +1296,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                                 value["usage"] = usage_value(spent);
                             }
                             value["text"] = json!(without_note(&e.message.content));
+                            if !e.message.images.is_empty() {
+                                value["images"] = json!(e.message.images.len());
+                                value["imageIds"] = json!(e.message.images.iter().map(|i| &i.id).collect::<Vec<_>>());
+                            }
                             value["turnId"] = json!(e.turn_id);
                             value["requestId"] = json!(e.request_id);
                         }
