@@ -14,6 +14,7 @@ pub mod flights;
 pub mod flow;
 pub mod grants;
 pub mod greeting;
+pub mod images;
 pub mod maintenance;
 pub mod messages_wire;
 pub mod metrics;

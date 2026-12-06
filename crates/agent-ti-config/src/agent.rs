@@ -134,6 +134,8 @@ pub struct ModelConfig {
     pub reasoning: bool,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    /// The model reads images: its entry's `input` lists `image`, as pi's model config does.
+    pub images: bool,
     /// Identity field (`agent`, `sessionId`, `turnId`, `userId`, `userName`, `tenantId`) to header name.
     pub identity_headers: BTreeMap<String, String>,
 }
@@ -366,6 +368,7 @@ const MODEL: &[&str] = &[
     "contextWindow",
     "maxOutputTokens",
     "identityHeaders",
+    "input",
 ];
 const PROFILE: &[&str] = &[
     "model",
@@ -1337,7 +1340,18 @@ fn model(r: &Reader, value: &Value, at: &str) -> Result<ModelConfig> {
             Ok(None)
         }
     };
+    let input = r.strings(m.get("input"), &format!("{at}.input"))?;
+    if let Some(bad) = input
+        .iter()
+        .find(|i| !matches!(i.as_str(), "text" | "image"))
+    {
+        return r.fail(
+            &format!("{at}.input"),
+            &format!("lists {bad}: an input is text or image"),
+        );
+    }
     Ok(ModelConfig {
+        images: input.iter().any(|i| i == "image"),
         api,
         model_id: r.string(m.get("modelId"), &format!("{at}.modelId"))?,
         base_url,

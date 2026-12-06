@@ -173,7 +173,8 @@ impl Archive {
         m: &agent_ti_store::OutboxMessage,
     ) -> Option<Value> {
         let msg: &Message = &m.message;
-        let (text, truncated) = truncate_bytes(&msg.content, MAX_TEXT_BYTES);
+        let content = archived_text(msg);
+        let (text, truncated) = truncate_bytes(&content, MAX_TEXT_BYTES);
         let mut d = json!({"id": format!("m{}", m.sequence), "role": msg.role, "text": text});
         if !m.turn_id.is_empty() {
             d["turn_id"] = json!(m.turn_id);
@@ -636,9 +637,45 @@ pub async fn run(host: Arc<Host>, agent: Arc<Agent>) {
     }
 }
 
+/// A message's text as archived. The archive keeps no image: a user message's images become
+/// notes in its text, so the record still says how many there were (`contracts/sessions/`).
+fn archived_text(msg: &Message) -> String {
+    let notes: Vec<String> = msg
+        .images
+        .iter()
+        .map(|i| crate::images::omitted(&i.mime_type))
+        .collect();
+    [msg.content.clone(), notes.join(" ")]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::creator;
+    use super::{archived_text, creator};
+    use agent_ti_core::{ImageRef, Message};
+
+    #[test]
+    fn an_archived_message_counts_its_images_and_holds_none() {
+        let photo = |id: &str| ImageRef {
+            id: id.into(),
+            mime_type: "image/jpeg".into(),
+            data: Some("/9j/4AAQ".into()),
+        };
+        let msg = Message {
+            images: vec![photo("a"), photo("b")],
+            ..Message::text("user", "这是哪个水表?")
+        };
+        let text = archived_text(&msg);
+        assert_eq!(
+            text,
+            "这是哪个水表?\n[image omitted: image/jpeg] [image omitted: image/jpeg]"
+        );
+        assert!(!text.contains("/9j/"));
+        assert_eq!(archived_text(&Message::text("user", "hi")), "hi");
+    }
 
     #[test]
     fn session_created_names_the_replica_in_the_id() {

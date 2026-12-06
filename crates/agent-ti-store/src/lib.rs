@@ -1,6 +1,6 @@
 //! One agent's SQLite journal: sessions, commands, steps, messages and events. One process owns
 //! the file, enforced by an OS lock, and the file records its agent.
-use agent_ti_core::Message;
+use agent_ti_core::{ImageRef, Message};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -178,6 +178,8 @@ pub struct Child {
     pub parent: String,
     pub spec: Value,
 }
+/// Bytes all writes in flight may hold: room for a prompt's images (4 of 5 MB, as base64).
+const WRITE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Submit {
     pub scope: UserScope,
@@ -191,6 +193,14 @@ pub struct Submit {
     pub traceparent: Option<String>,
     pub reply: Option<Reply>,
     pub when_busy: Option<String>,
+    /// The prompt's images, stored with its command in the same transaction.
+    pub images: Vec<NewImage>,
+}
+/// An image as a prompt gives it: its media type and base64 bytes.
+#[derive(Clone, Debug)]
+pub struct NewImage {
+    pub mime_type: String,
+    pub data: String,
 }
 #[derive(Clone)]
 pub struct Completion {
@@ -398,7 +408,7 @@ impl AgentStore {
             limits,
             _lock: Some(lock),
             writes: tokio::sync::Semaphore::new(64),
-            write_bytes: tokio::sync::Semaphore::new(8 * 1024 * 1024),
+            write_bytes: tokio::sync::Semaphore::new(WRITE_BYTES),
         })
     }
     /// Opens (creating if missing) the schema `ti_<agent>` in the Postgres database at `url` as the
@@ -449,7 +459,7 @@ impl AgentStore {
             limits,
             _lock: None,
             writes: tokio::sync::Semaphore::new(64),
-            write_bytes: tokio::sync::Semaphore::new(8 * 1024 * 1024),
+            write_bytes: tokio::sync::Semaphore::new(WRITE_BYTES),
         })
     }
     pub fn dialect(&self) -> Dialect {

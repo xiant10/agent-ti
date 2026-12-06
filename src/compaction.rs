@@ -150,7 +150,20 @@ pub fn serialize(messages: &[&Message]) -> String {
     let mut parts = Vec::new();
     for m in messages {
         match m.role.as_str() {
-            "user" if !m.content.is_empty() => parts.push(format!("[User]: {}", m.content)),
+            "user" if !m.content.is_empty() || !m.images.is_empty() => {
+                // A summary holds no image, only that there was one.
+                let notes: Vec<String> = m
+                    .images
+                    .iter()
+                    .map(|i| crate::images::omitted(&i.mime_type))
+                    .collect();
+                let text = [m.content.clone(), notes.join(" ")]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                parts.push(format!("[User]: {text}"))
+            }
             "assistant" => {
                 if !m.content.is_empty() {
                     parts.push(format!("[Assistant]: {}", m.content));

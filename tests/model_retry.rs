@@ -69,6 +69,7 @@ async fn run(
         context_window: None,
         max_output_tokens: None,
         identity_headers: Default::default(),
+        images: false,
     };
     let retry = Retry {
         max_retries,

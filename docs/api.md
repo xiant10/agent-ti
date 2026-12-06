@@ -43,7 +43,7 @@ Headers, tokens and SSE resume are as agent-pi's. Session IDs are `<agent>.<inst
 }
 ```
 
-With an archive, `capabilities` adds `archive`, and the manifest adds `"archive": {"lag_records", "lag_seconds"}`, and `drained` while the lifecycle feed says to drain. On a shared store (`storage.kind: postgres`), `capabilities` adds `sharedStore`: the replica serves every session of its pool, whichever replica's name its ID carries, and answers `421` only for another pool's; `drained` stays `false`. See the workspace's `contracts/agent/README.md`, "Shared store". `pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
+`capabilities` adds `images` when the model of the default profile declares `"input": ["text", "image"]` (a session's own list follows its profile's model). With an archive, `capabilities` adds `archive`, and the manifest adds `"archive": {"lag_records", "lag_seconds"}`, and `drained` while the lifecycle feed says to drain. On a shared store (`storage.kind: postgres`), `capabilities` adds `sharedStore`: the replica serves every session of its pool, whichever replica's name its ID carries, and answers `421` only for another pool's; `drained` stays `false`. See the workspace's `contracts/agent/README.md`, "Shared store". `pool` is the agent's name. `models` lists the agent's model entries, and `tenant_config` appears for an agent tenants may customize, whose admins pick among those models. An agent-pi feature not yet ported, such as `mcpEndpoint`, is accepted with a warning and left out of the manifest.
 
 ## Methods
 
@@ -53,6 +53,22 @@ Every agent-pi method: `agents.list`, `session.create`, `list`, `get`, `messages
 | --- | --- | --- |
 | `session.greet` | `channel?` (`call`), `locale?`, `timeZone?`, `client?` (at most 16 strings), `requestId?`, `turnId?`, `prepare?`, `dryRun?` | `{text, source: "greeting", by: "model" or "text", turnId}`, or `{skipped: "off" | "busy" | "recent" | "empty"}`. With `Accept: text/event-stream`, `greeting.delta` events first. `prepare` answers `{prepared: true}` and keeps the text 60 seconds for the call; `dryRun` adds `instructions`, `variables` and `wouldSkip` and says nothing |
 | `variables.catalog` | | `{variables: [{name, description, trust, source, example?}]}`, every variable a greeting can use. Needs no session |
+
+One more, for the `images` capability:
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `session.image` | `imageId` | `{mimeType, data}`, data as base64: one image of a user message in this session. Anyone else's, or an ID the session doesn't hold, is `404` |
+
+## Images
+
+Under `images`, `session.prompt`, `steer` and `interrupt` take `input` parts `{type: "image", data, mimeType}` beside `{type: "text", text}`. `data` is base64, and `mimeType` is `image/png`, `image/jpeg`, `image/webp` or `image/gif`. A message carries at most 4 images, each at most 5 MB decoded, with or without text. Anything else is `400`, naming the limit, and stores nothing. A session without `images` refuses every image part with `400` ("this agent's model doesn't read images").
+
+- In `session.messages`, a user message with images has `images` (the count) and `imageIds` (one per image, in order). `session.image` reads each one.
+- The model sees the text first, then the images: `image_url` data URLs on Chat Completions, base64 `image` blocks on the Messages API.
+- Only the latest 3 user messages that carry images send their images. In older ones, each image is the note `[image omitted: <mimeType>]`. Compaction summaries hold the notes, never an image.
+- The archive gets the same notes in the message's text, never image data or IDs, so a session continued from it has no earlier images.
+- A provider's `400` that mentions an image ends the run with "the model couldn't read an image", not retried.
 
 What's different in results:
 

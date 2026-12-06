@@ -284,7 +284,7 @@ pub fn load_host(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ho
         Ok(n)
     };
     let limits = HostLimits {
-        max_body_bytes: positive("maxBodyBytes", 1_000_000)? as usize,
+        max_body_bytes: positive("maxBodyBytes", 32_000_000)? as usize,
         max_concurrent_runs: positive("maxConcurrentRuns", 200)? as usize,
         max_concurrent_runs_per_tenant: positive("maxConcurrentRunsPerTenant", 100)? as usize,
         max_queued_per_tenant: positive("maxQueuedPerTenant", 1024)?,

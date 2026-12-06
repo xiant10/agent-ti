@@ -9,6 +9,7 @@ const TABLES: &[&str] = &[
     "sessions",
     "create_keys",
     "commands",
+    "session_images",
     "messages",
     "events",
     "cancel_keys",

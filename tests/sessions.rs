@@ -46,6 +46,7 @@ fn submit(s: UserScope, id: &str, key: &str) -> Submit {
         traceparent: None,
         reply: None,
         when_busy: None,
+        images: vec![],
     }
 }
 async fn claim_next(store: &AgentStore) -> Option<Work> {
@@ -418,6 +419,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         is_error: false,
         source: None,
         thinking: vec![],
+        images: vec![],
     };
     let tool_msg = agent_ti_core::Message {
         role: "tool".into(),
@@ -427,6 +429,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         is_error: false,
         source: None,
         thinking: vec![],
+        images: vec![],
     };
     store
         .finish(&work, done(vec![assistant_msg, tool_msg]))
@@ -797,4 +800,65 @@ async fn a_replys_thinking_survives_a_restart() {
     let kept: ModelReply = serde_json::from_value(value).unwrap();
     assert_eq!(kept.message, reply.message);
     store.close().await;
+}
+#[tokio::test]
+async fn a_prompts_images_stay_beside_it_and_go_with_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("assistant.sqlite")).await;
+    let a = scope("a", "alice");
+    let id = store
+        .create(create(a.clone(), "assistant.r0.img", "c"))
+        .await
+        .unwrap()
+        .0
+        .session_id;
+    let mut prompt = submit(a.clone(), &id, "p");
+    prompt.input = String::new();
+    prompt.images = vec![
+        NewImage {
+            mime_type: "image/png".into(),
+            data: "iVBORw0K".into(),
+        },
+        NewImage {
+            mime_type: "image/jpeg".into(),
+            data: "/9j/4AAQ".into(),
+        },
+    ];
+    store.admit(prompt).await.unwrap();
+    let work = claim_next(&store).await.unwrap();
+    let history = store.history(&work).await.unwrap();
+    let user = history.iter().find(|m| m.role == "user").unwrap();
+    // By reference, in the order given, and never their bytes.
+    assert_eq!(
+        user.images
+            .iter()
+            .map(|i| (i.mime_type.as_str(), i.data.is_none()))
+            .collect::<Vec<_>>(),
+        vec![("image/png", true), ("image/jpeg", true)]
+    );
+    let first = user.images[0].id.clone();
+    assert_eq!(
+        store.image(&a, &id, &first).await.unwrap(),
+        Some(("image/png".into(), "iVBORw0K".into()))
+    );
+    // Only the session's owner reads it.
+    assert_eq!(
+        store.image(&scope("a", "bob"), &id, &first).await.unwrap(),
+        None
+    );
+    let model = store
+        .images_for_model(&a, &id, std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    assert_eq!(model[&first].1, "iVBORw0K");
+    // Deleting the session deletes its images in the same step.
+    store.archive_delete("a", "assistant", &id).await.unwrap();
+    assert_eq!(
+        store
+            .images_for_model(&a, &id, std::slice::from_ref(&first))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
 }
