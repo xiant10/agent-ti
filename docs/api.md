@@ -76,6 +76,7 @@ What's different in results:
 - `usage` counts input and output tokens only (`cacheRead` and `cacheWrite` are `0`), the session's own and foreground sub-agents' under `tools.subagents`.
 - `session.create` with `continuesFrom: <session ID>`, under the `archive` capability, starts a session with that one's messages from t10-sessions, read with the caller's own token: someone else's or a deleted one is `404`, and one already continued is `409` with `data.code: "session_continued"` and `data.sessionId`. While draining, `session.create` is `503`; every other method still answers.
 - A session created with `metadata.configDraft: true` runs on its owner's draft customization from `t10-agent-control`, read every turn.
+- A session with no title, or a blank one, takes `metadata.title` from the first message sent to it: its first non-blank line, trimmed, at most 60 characters with "…", set when the message is admitted. A message of pictures only sets none. `session.create`, `get` and `list` include `empty: true` until anything has been sent, as the contract says.
 
 ## Events
 

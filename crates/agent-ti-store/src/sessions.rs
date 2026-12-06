@@ -67,11 +67,32 @@ fn session(row: &sqlx::any::AnyRow) -> StoreResult<Session> {
         busy: row.get::<i64, _>("busy") != 0,
         parked: row.get("parked"),
         parent: row.get("parent"),
+        empty: row.get::<i64, _>("empty") != 0,
     })
+}
+/// The longest title an agent gives a session from its first message, as Workbench's own.
+const TITLE_CHARS: usize = 60;
+/// The title a session takes from its first message: the first non-blank line, trimmed, cut to
+/// `TITLE_CHARS` with "…". `None` for a message with no text, such as pictures only.
+pub fn title_of(input: &str) -> Option<String> {
+    let line = input.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= TITLE_CHARS {
+        return Some(line.to_string());
+    }
+    Some(line.chars().take(TITLE_CHARS - 1).collect::<String>() + "…")
+}
+/// Whether metadata lacks a title a person can read.
+fn untitled(metadata: &Value) -> bool {
+    metadata
+        .get("title")
+        .and_then(Value::as_str)
+        .is_none_or(|title| title.trim().is_empty())
 }
 const SESSION: &str = "SELECT s.*, \
  CASE WHEN EXISTS(SELECT 1 FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status IN ('queued','running','parked')) THEN 1 ELSE 0 END AS busy, \
- (SELECT COUNT(*) FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status='parked') AS parked \
+ (SELECT COUNT(*) FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id AND c.status='parked') AS parked, \
+ CASE WHEN EXISTS(SELECT 1 FROM commands c WHERE c.tenant_id=s.tenant_id AND c.agent_id=s.agent_id AND c.session_id=s.session_id) \
+   OR EXISTS(SELECT 1 FROM messages m WHERE m.tenant_id=s.tenant_id AND m.agent_id=s.agent_id AND m.session_id=s.session_id) THEN 0 ELSE 1 END AS empty \
  FROM sessions s";
 async fn owned(
     conn: &mut AnyConnection,
@@ -656,6 +677,17 @@ impl AgentStore {
             || pending as u64 >= self.limits.max_queued_per_session
         {
             return Err(StoreError::QuotaExceeded);
+        }
+        // A session with no title takes one from the first message sent to it, in this transaction, so
+        // two replicas can't both write it.
+        let mut metadata: Value = decode(row.get("metadata"))?;
+        if untitled(&metadata)
+            && let (Some(title), Some(fields)) = (title_of(&r.input), metadata.as_object_mut())
+        {
+            fields.insert("title".into(), Value::String(title));
+            sqlx::query("UPDATE sessions SET metadata=$1,version=version+1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4")
+                .bind(metadata.to_string()).bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id)
+                .execute(&mut *tx).await.map_err(db)?;
         }
         let command = uuid::Uuid::new_v4().to_string();
         // A plugin's reply to an idle session is written at once; a busy session gets it at its turn.

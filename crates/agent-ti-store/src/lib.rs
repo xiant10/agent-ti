@@ -16,7 +16,7 @@ mod sessions;
 pub use sessions::{
     ArchiveHold, ArchivedHeader, Copied, Ended, GRACE_MS, LEASE_MS, Notice, Notices, OutboxMessage,
     OutboxRow, Pruned, SessionUsage, Settled, ShipperLock, Summary, TaskMessage, TaskRow,
-    UnattendedBudget,
+    UnattendedBudget, title_of,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,9 @@ pub struct Session {
     /// For a child session: the session whose tool call runs it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Nothing has been sent to it yet: the contract's `empty: true`, left out once anything has been.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DurableEvent {
