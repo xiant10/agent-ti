@@ -173,6 +173,10 @@ Copied from agent-pi:
 - **Speech segmentation on the server:** `speech` events carry complete sentences, markdown stripped, flushed at tool start and run end.
 - **`consult_expert`:** the voice profile's fast model can hand a hard question to a child run on the expert model, as in agent-pi's [delegation](../../agent-pi/docs/delegation.md). Sub-agents and background tasks follow agent-pi's documents.
 
+## Memory
+
+With `memory` in `agent.json`, each turn reads its memory block from t10-memory's `memory_context` (through the gateway, within `timeoutMs`), journaled as a step and added as the last system section, byte-identical while memory is unchanged; a slow or failing read leaves the turn with the last block and records `memory.unavailable`. A session with `metadata.memory: "off"` reads none and calls no memory tool. It's built into the runtime rather than written as a plugin, because it needs the session's metadata, the turn's grant and the journal, which the plugin SDK doesn't give. See [memory.md](memory.md).
+
 ## R5: multi-user and scaling
 
 - **Sessions.** One logical worker per busy session serializes its transcript; many sessions run as Tokio tasks. Idle sessions hold no task or memory.

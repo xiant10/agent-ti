@@ -201,6 +201,8 @@ struct Journal {
     thinking_level: String,
     /// The tenant's customization this turn pinned, which cuts every tool offered.
     config: Option<Arc<crate::tenant_config::TenantConfig>>,
+    /// The person turned memory off for this session, so no memory tool runs.
+    memory_off: bool,
 }
 /// The current model message: its ID, and the text streamed of it so far.
 #[derive(Default)]
@@ -802,6 +804,33 @@ impl ToolPort for Journal {
                         &self.work.session_id,
                         1,
                     );
+                    // memory_context is the harness's alone, and a session with memory off calls
+                    // no memory tool; neither reaches the gateway.
+                    let memory_refusal = if call.name == crate::memory::CONTEXT_TOOL {
+                        Some(
+                            "memory_context is read by the harness, not called by the model; search with memory_search.",
+                        )
+                    } else if self.memory_off && crate::memory::is_memory_tool(&call.name) {
+                        Some(
+                            "memory_off: the user turned memory off for this conversation; don't save, search or use memory in it.",
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = memory_refusal {
+                        let outcome = ToolOutcome::error(reason);
+                        self.agent
+                            .store
+                            .record(
+                                &self.work,
+                                &id,
+                                serde_json::to_value(&outcome).unwrap(),
+                                finished(&outcome),
+                            )
+                            .await
+                            .map_err(error)?;
+                        return Ok(outcome);
+                    }
                     let mut call = call;
                     for plugin in &self.agent.plugins {
                         let ctx = Memo {
@@ -1046,6 +1075,38 @@ async fn start_compacted(
     let head = compaction_head(agent, work).await?;
     Ok((head, (head == read_head).then_some(history)))
 }
+/// The turn's memory section, journaled as a step so a replay after a restart reads the same
+/// block the run started with (`crate::memory`).
+async fn memory_step(
+    host: &Arc<Host>,
+    agent: &Arc<Agent>,
+    work: &Work,
+    prefix: &str,
+    metadata: &Value,
+) -> Result<Option<String>, ExecutionError> {
+    let step = Operation {
+        id: format!("{prefix}memory"),
+        kind: "memory".into(),
+        input: json!({}),
+        unsafe_effect: false,
+        event: None,
+    };
+    if let Prepared::Recorded(value) = agent
+        .store
+        .prepare(work, step.clone())
+        .await
+        .map_err(error)?
+    {
+        return Ok(value["section"].as_str().map(str::to_owned));
+    }
+    let section = crate::memory::section(host, agent, work, metadata).await;
+    agent
+        .store
+        .record(work, &step.id, json!({ "section": section }), None)
+        .await
+        .map_err(error)?;
+    Ok(section)
+}
 async fn compaction_head(agent: &Agent, work: &Work) -> Result<Option<i64>, ExecutionError> {
     agent
         .store
@@ -1101,7 +1162,7 @@ async fn run(
             }
         }
     };
-    let instructions = match &child {
+    let mut instructions = match &child {
         Some(c) => agent.render_child_instructions(
             &work.profile,
             &session_skills,
@@ -1111,6 +1172,16 @@ async fn run(
         ),
         None => agent.render_instructions(&work.profile, &session_skills, config.as_deref()),
     };
+    let prefix = generation_prefix(generation);
+    // The memory block comes after the agent's own instructions. A child gets only what its
+    // parent hands it, never the person's memory.
+    if child.is_none()
+        && agent.config.memory.is_some()
+        && let Some(text) =
+            memory_step(&host, &agent, &work, &prefix, &stored.session.metadata).await?
+    {
+        instructions.push(text);
+    }
     let spec = ExecutionSpec {
         instructions,
         model: model_name.clone(),
@@ -1131,7 +1202,6 @@ async fn run(
     };
     // Which summary the run starts from is a step of its own, so a replay after a restart starts
     // from the same history even when a newer summary has been placed since.
-    let prefix = generation_prefix(generation);
     let context_step = Operation {
         id: format!("{prefix}context"),
         kind: "context".into(),
@@ -1187,6 +1257,9 @@ async fn run(
             config.as_deref(),
         )
         .await;
+    // memory_context is the harness's, read above; the model searches with memory_search.
+    let mut offered_list = offered_list;
+    offered_list.retain(|t| t.name != crate::memory::CONTEXT_TOOL);
     let descriptors = offered_list
         .iter()
         .map(|t| ToolDescriptor {
@@ -1213,6 +1286,7 @@ async fn run(
             .map_or(&profile.thinking_level, |c| &c.thinking_level)
             .clone(),
         config,
+        memory_off: crate::memory::off(&stored.session.metadata),
     };
     execute_with_hooks(
         &spec,

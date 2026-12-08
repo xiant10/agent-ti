@@ -15,6 +15,7 @@ pub mod grants;
 pub mod greeting;
 pub mod images;
 pub mod maintenance;
+pub mod memory;
 pub mod messages_wire;
 pub mod metrics;
 pub mod plugins;

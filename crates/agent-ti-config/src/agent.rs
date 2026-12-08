@@ -29,10 +29,20 @@ pub struct AgentConfig {
     pub greeting: Option<crate::GreetingConfig>,
     /// Context variables backed by the agent's tools, by name.
     pub variables: BTreeMap<String, crate::VariableConfig>,
+    /// The memory block each turn reads from t10-memory (`docs/memory.md`); `None` reads none.
+    pub memory: Option<MemoryConfig>,
     /// Fields accepted for agent-pi compatibility whose feature isn't ported, for startup warnings.
     pub unported: Vec<String>,
     /// Host settings present in the file; the host file's values apply.
     pub host_fields: Vec<String>,
+}
+
+/// Where a turn's memory block comes from: `memory_context` on one of the agent's grant MCP
+/// servers, waited for at most `timeout_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryConfig {
+    pub server: String,
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +332,7 @@ const TOP: &[&str] = &[
     "limits",
     "greeting",
     "variables",
+    "memory",
     "mcpEndpoint",
     "http",
     "durable",
@@ -1226,6 +1237,26 @@ pub fn load_agent(
         compaction,
         retry,
     };
+    let memory_section =
+        r.optional_object(top.get("memory"), "memory", &["server", "timeoutMs"])?;
+    let memory = match r.optional_string(memory_section.get("server"), "memory.server")? {
+        Some(server) if !server.is_empty() => {
+            match mcp_servers
+                .iter()
+                .find(|m: &&McpServerConfig| m.name == server)
+            {
+                Some(m) if matches!(m.auth, McpAuth::Grant { .. }) => {}
+                Some(_) => return r.fail("memory.server", "names a server with auth \"grant\""),
+                None => return r.fail("memory.server", "names one of mcpServers"),
+            }
+            let timeout_ms = r.count(memory_section.get("timeoutMs"), "memory.timeoutMs", 400)?;
+            if !(50..=5000).contains(&timeout_ms) {
+                return r.fail("memory.timeoutMs", "is 50 to 5000");
+            }
+            Some(MemoryConfig { server, timeout_ms })
+        }
+        _ => None,
+    };
     let bundle = r.optional_string(top.get("bundle"), "bundle")?;
     let variables = crate::greeting::variables(&r, top.get("variables"), "variables")?;
     let greeting = crate::greeting::greeting(
@@ -1256,6 +1287,7 @@ pub fn load_agent(
         durable,
         greeting,
         variables,
+        memory,
         unported,
         host_fields,
     })

@@ -67,6 +67,9 @@ A failing security hook (`authenticate`, `before_tool_call`) fails closed. A fai
 
 ## Library
 
+Memory isn't a plugin: it needs the session's metadata, the turn's grant and a journaled step, so it's built into the runtime ([memory.md](memory.md)).
+
+
 agent-pi's `agent-pi/plugins` library is the list to port: `guardrails`, `shortcuts` (FAQ answers without the model, from agent-pi's FAQ file format), `clock`, `audit`.
 
 ## Plugin identity
