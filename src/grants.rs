@@ -148,9 +148,15 @@ impl GrantBroker {
             Some(g) => g,
             None => {
                 // A simulated session's grant is simulated (openspec change improve-agent-setup).
+                // A session that can't be read gets no grant: a real one, kept for the session's life, would give a
+                // test of a draft real effects.
                 let simulate = match store.state(scope, session_id).await {
                     Ok(state) => crate::simulate::is_simulated(&state.session.metadata),
-                    Err(_) => false,
+                    Err(e) => {
+                        return Err(GrantError::Unavailable(format!(
+                            "the session can't be read to open its grant: {e:?}"
+                        )));
+                    }
                 };
                 self.open(principal, parent, simulate, traceparent).await?
             }

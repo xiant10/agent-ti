@@ -118,10 +118,12 @@ impl TenantConfig {
                 .to_owned(),
             tools_off: strings(&content["tools"]["off"]),
             tools_on: strings(&content["tools"]["on"]),
-            tools_mode: match content["tools"]["mode"].as_str() {
-                None | Some("deny") => ToolsMode::Deny,
-                Some("allow") => ToolsMode::Allow,
-                Some(other) => {
+            // Absent is deny; anything else that isn't "deny" or "allow", a number included, fails closed.
+            tools_mode: match &content["tools"]["mode"] {
+                Value::Null => ToolsMode::Deny,
+                Value::String(mode) if mode == "deny" => ToolsMode::Deny,
+                Value::String(mode) if mode == "allow" => ToolsMode::Allow,
+                other => {
                     tracing::warn!(version, mode = %other, "unknown tool list mode: no owned tool is offered");
                     ToolsMode::Unknown
                 }
@@ -485,6 +487,21 @@ mod tests {
         // Another owner, and the harness's own tools, aren't touched.
         assert!(c.allows(Some("knowledge"), "knowledge_search"));
         assert!(c.allows(None, "load_skill"));
+    }
+
+    #[test]
+    fn a_mode_that_isnt_a_known_string_fails_closed() {
+        for mode in [
+            json!(1),
+            json!(["allow"]),
+            json!({"allow": true}),
+            json!(true),
+        ] {
+            let c = config(json!({"tools": {"mode": mode, "on": ["collab:*"]}}));
+            assert!(!c.allows(Some("collab"), "work_get"), "{mode}");
+            assert!(c.allows(None, "load_skill"), "{mode}");
+        }
+        assert!(config(json!({"tools": {"off": []}})).allows(Some("collab"), "work_get"));
     }
 
     /// The workspace's `contracts/agent/tool-lists.json`, which the tool gateway runs too.

@@ -990,7 +990,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
         .unwrap_or("")
         .to_owned();
     // The observer of a teammate's simulated test session reads it, and does nothing else.
-    let s = if matches!(r.method.as_str(), "session.get" | "session.messages") {
+    let s = if matches!(
+        r.method.as_str(),
+        "session.get" | "session.messages" | "session.tool" | "session.image"
+    ) {
         observed_scope(&agent, s, &session_id).await
     } else {
         s
