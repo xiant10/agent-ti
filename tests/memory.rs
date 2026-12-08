@@ -108,7 +108,8 @@ async fn start_fakes() -> (Fakes, String) {
     (fakes, url)
 }
 
-async fn boot(fakes_url: &str, dir: &std::path::Path, timeout_ms: u64) -> String {
+/// Writes the agent and host files, and answers the host file and port.
+fn configure(fakes_url: &str, dir: &std::path::Path, timeout_ms: u64) -> (std::path::PathBuf, u16) {
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -136,6 +137,11 @@ async fn boot(fakes_url: &str, dir: &std::path::Path, timeout_ms: u64) -> String
     });
     let file = dir.join("host.json");
     std::fs::write(&file, host.to_string()).unwrap();
+    (file, port)
+}
+
+async fn boot(fakes_url: &str, dir: &std::path::Path, timeout_ms: u64) -> String {
+    let (file, port) = configure(fakes_url, dir, timeout_ms);
     let host = agent_ti_config::load_host(&file, &|_| None).unwrap();
     tokio::spawn(async move { agent_ti::server::start(host).await.unwrap() });
     let base = format!("http://127.0.0.1:{port}");
@@ -298,6 +304,8 @@ async fn memory_reaches_the_model_stable_until_it_changes() {
         systems.iter().all(|s| s == &systems[0]),
         "the section changed with memory unchanged"
     );
+    // A search never finds memory_context for the model.
+    // (search_tools runs over the same list; see Agent::profile_tools.)
     // The model is never offered memory_context.
     for r in &requests {
         let tools = r["tools"].to_string();
@@ -383,4 +391,23 @@ async fn a_conversation_with_memory_off() {
         requests.last().unwrap()
     );
     assert!(!messages.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_never_finds_memory_context() {
+    let (_fakes, url) = start_fakes().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = configure(&url, dir.path(), 2000);
+    let host = agent_ti_config::load_host(&file, &|_| None).unwrap();
+    let snapshot = agent_ti_config::FileSource::snapshot(&dir.path().join("agent.json")).unwrap();
+    let agent = agent_ti::agents::Agent::load(&host, snapshot)
+        .await
+        .unwrap();
+    agent.relist_server(0, &reqwest::Client::new()).await;
+    let chat = &agent.config.profiles["chat"];
+    let hits = agent
+        .search_tools("memory context block for this run", 10, "acme", chat, None)
+        .await;
+    assert!(hits.iter().all(|h| h.tool.name != "memory_context"));
+    assert!(hits.iter().any(|h| h.tool.name == "memory_search"));
 }

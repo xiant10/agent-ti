@@ -1033,8 +1033,10 @@ impl Agent {
         config: Option<&TenantConfig>,
     ) -> Vec<crate::catalog::CatalogTool> {
         let mut tools = self.catalog_tools(tenant).await;
+        // memory_context is the harness's (crate::memory): never searched for or preloaded.
         tools.retain(|t| {
-            allowed(profile, &t.server, &t.mcp_name, &t.name)
+            t.name != crate::memory::CONTEXT_TOOL
+                && allowed(profile, &t.server, &t.mcp_name, &t.name)
                 && config.is_none_or(|c| c.allows(t.owner.as_deref(), &t.mcp_name))
         });
         tools
