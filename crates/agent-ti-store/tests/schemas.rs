@@ -49,3 +49,26 @@ async fn a_schema_belongs_to_one_agent() {
     second.close().await;
     testing::drop_schema(&url, &agent).await;
 }
+
+/// Skill workflows were removed: a store whose sessions kept a flow trace (`0009` on SQLite, `0001`
+/// on Postgres) loses the column when it migrates, on both.
+#[tokio::test]
+async fn sessions_keep_no_flow_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = AgentStore::open(&dir.path().join("a.sqlite"), "a", limits())
+        .await
+        .unwrap();
+    let columns = sqlite.columns().await;
+    assert!(!columns["sessions"].contains(&"flow".to_string()));
+    let Some(url) = testing::postgres_url() else {
+        return;
+    };
+    let agent = testing::fresh_agent();
+    let postgres = AgentStore::open_postgres(&url, &agent, limits())
+        .await
+        .unwrap();
+    let columns = postgres.columns().await;
+    postgres.close().await;
+    testing::drop_schema(&url, &agent).await;
+    assert!(!columns["sessions"].contains(&"flow".to_string()));
+}

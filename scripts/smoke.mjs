@@ -46,27 +46,6 @@ if(mode==='prepare-child-restart'){
  writeFileSync(process.argv[3],JSON.stringify({session:id,key,cursor:snapshot[0].eventId}));
  console.log('accepted and in a sub-agent before restart');process.exit(0);
 }
-if(mode==='prepare-flow-restart'){
- const id=await create();const snapshot=await follow(id,{stop:e=>e.type==='snapshot'});const tools=(await stats()).tools;
- assert.equal((await rpc('session.prompt',{input:'flow slow',requestId:randomUUID(),wait:false},id)).status,200);
- // Killed with a flow's first tool finished and its second, unsafe one in flight.
- for(let i=0;i<100&&((await stats()).tools.slow_write??0)===(tools.slow_write??0);i++)await sleep(50);
- writeFileSync(process.argv[3],JSON.stringify({session:id,cursor:snapshot[0].eventId,tools}));
- console.log('accepted and inside a flow\'s unsafe tool call before restart');process.exit(0);
-}
-if(mode==='verify-flow-restart'){
- const state=JSON.parse(readFileSync(process.argv[3]));
- await follow(state.session,{cursor:state.cursor,timeout:30000});
- const {tools}=await stats();
- assert.equal(tools.echo,(state.tools.echo??0)+1,'the finished lookup ran again');
- assert.equal(tools.slow_write,(state.tools.slow_write??0)+1,'the cut-off write ran again');
- const result=(await rpc('session.messages',{},state.session)).result.messages.find(m=>m.role==='tool');
- assert.match(result.text,/<step id="found" status="not_found">\nechoed/);
- assert.match(result.text,/<step id="save" status="failed">\ninterrupted/);
- const flow=(await rpc('session.get',{},state.session)).result.flow;
- assert.equal(flow.status,'completed');assert.equal(flow.steps.find(s=>s.stepId==='save').status,'failed');
- console.log('PASS restart inside a flow: the finished call reused, the cut-off write not repeated, the model told');process.exit(0);
-}
 if(mode==='prepare-task-restart'){
  const id=await create();const snapshot=await follow(id,{stop:e=>e.type==='snapshot'});const calls=(await stats()).modelCalls;
  await prompt(id,'start slow task');
@@ -359,42 +338,20 @@ assert.match(scraped,/agent_ti_tool_seconds_count\{agent="ti-demo",server="tools
 assert.match(scraped,/agent_ti_tokens_total\{agent="ti-demo",kind="input"\} \d+/);
 assert.match(scraped,/agent_ti_store_bytes\{agent="ti-demo"\} [1-9]/);
 assert.match(scraped,/agent_ti_runs_active\{\} \d+/);
-// Flows: `load_skill` with `query` runs a deterministic flow without the model.
-const flowed=await create();const beforeFlow=await stats();
-const flowRun=await prompt(flowed,'flow lookup');
-const traces=flowRun.filter(e=>e.type==='flow.updated').map(e=>e.trace);
-assert.ok(traces.length>4,JSON.stringify(flowRun.map(e=>e.type)));
-const last=traces.at(-1);assert.equal(last.flowId,'lookup');assert.equal(last.status,'completed');assert.equal(last.llmCallsSaved,1);
-assert.deepEqual(Object.fromEntries(last.steps.map(s=>[s.stepId,s.status])),{start:'completed',extract:'completed',check:'completed',ask:'skipped',find:'completed',gate:'completed',save:'skipped',reply:'completed'});
-const afterFlow=await stats();assert.equal(afterFlow.tools.echo,beforeFlow.tools.echo+1);assert.equal(afterFlow.tools.slow_write??0,beforeFlow.tools.slow_write??0);
-assert.equal(afterFlow.modelCalls,beforeFlow.modelCalls+2,'one call for load_skill, one for the answer');
-const evidence=(await rpc('session.messages',{},flowed)).result.messages.find(m=>m.role==='tool').text;
-assert.match(evidence,/Answer from what the lookup found/);assert.match(evidence,/<flow_evidence skill="lookup" mode="deterministic"/);assert.match(evidence,/"subject":"find acme"/);
-assert.equal((await rpc('session.get',{},flowed)).result.flow.status,'completed');
-assert.equal((await follow(flowed,{stop:e=>e.type==='snapshot'}))[0].flow.flowId,'lookup');
-// A step that asks stops the flow, with nothing called; the model is given the question.
-const asked=await create();const echoes=(await stats()).tools.echo;
-const askRun=await prompt(asked,'flow ask');
-assert.equal(askRun.filter(e=>e.type==='flow.updated').at(-1).trace.status,'needs_input');
-assert.equal((await stats()).tools.echo,echoes);
-assert.match((await rpc('session.messages',{},asked)).result.messages.find(m=>m.role==='tool').text,/<flow_needs_input>\nWhich ambiguous acme do you mean\?\n<\/flow_needs_input>/);
-// Without a query, the trace follows the model: done when it answers.
-const guided=await create();
-const guidedRun=await prompt(guided,'guided skill');
-const guidedTraces=guidedRun.filter(e=>e.type==='flow.updated').map(e=>e.trace);
-assert.equal(guidedTraces[0].mode,'guided');assert.equal(guidedTraces[0].status,'running');assert.equal(guidedTraces.at(-1).status,'completed');
-// skills.list shows flows, and skills.checkFlow checks an edit without saving it.
+// Skills: `load_skill` returns the skill's instructions and calls nothing; skill workflows were
+// removed, so a `query` changes nothing and there's no flow trace or `skills.checkFlow`.
+const skilled=await create();const beforeSkill=await stats();
+const skillRun=await prompt(skilled,'skill query');
+assert.ok(!skillRun.some(e=>e.type==='flow.updated'),JSON.stringify(skillRun.map(e=>e.type)));
+const afterSkill=await stats();assert.equal(afterSkill.tools.echo??0,beforeSkill.tools.echo??0);assert.equal(afterSkill.tools.slow_write??0,beforeSkill.tools.slow_write??0);
+assert.equal(afterSkill.modelCalls,beforeSkill.modelCalls+2,'one call for load_skill, one for the answer');
+const loaded=(await rpc('session.messages',{},skilled)).result.messages.find(m=>m.role==='tool').text;
+assert.match(loaded,/Answer from what the lookup found/);assert.doesNotMatch(loaded,/flow_evidence|flow_needs_input/);
+assert.equal((await rpc('session.get',{},skilled)).result.flow,undefined);
+assert.equal((await follow(skilled,{stop:e=>e.type==='snapshot'}))[0].flow,undefined);
 const skillList=(await rpc('skills.list')).result.skills;
-const lookupSkill=skillList.find(s=>s.name==='lookup');assert.equal(lookupSkill.flow.mode,'deterministic');assert.equal(skillList.find(s=>s.name==='guided').flow.mode,'guided');
-const edited=await rpc('skills.checkFlow',{skill:'lookup',flow:{...lookupSkill.flow,title:'Edited'}});
-assert.equal(edited.status,200,JSON.stringify(edited));assert.equal(edited.result.flow.title,'Edited');assert.ok(edited.result.tools.includes('echo'));
-const badNode={id:'bad',kind:'tool',label:'Bad',tools:['delete_everything']};
-assert.equal((await rpc('skills.checkFlow',{skill:'lookup',flow:{...lookupSkill.flow,nodes:[...lookupSkill.flow.nodes,badNode]}})).status,400);
-const customFlow={id:'mine',title:'Mine',mode:'deterministic',nodes:[{id:'start',kind:'start',label:'S'},{id:'look',kind:'tool',label:'L',call:{tool:'tools_echo'}}],edges:[{id:'e',source:'start',target:'look'}]};
-assert.equal((await rpc('skills.checkFlow',{skill:'mine',flow:customFlow})).status,400);
-assert.equal((await rpc('skills.checkFlow',{skill:'mine',flow:customFlow,tools:['tools:echo']})).status,200);
-assert.equal((await rpc('skills.list')).result.skills.find(s=>s.name==='lookup').flow.title,'Lookup');
-assert.equal((await rpc('skills.list')).result.skills.some(s=>s.name==='mine'),false);
+assert.ok(skillList.some(s=>s.name==='lookup'));assert.ok(skillList.every(s=>s.flow===undefined),JSON.stringify(skillList));
+assert.notEqual((await rpc('skills.checkFlow',{skill:'lookup',flow:{id:'lookup',nodes:[{id:'start',kind:'start'}],edges:[]}})).status,200);
 // Acknowledgements (src/progress.rs; ti-ack: on, 3 s deadline, `waiting` after 1 s quiet). A stream opens
 // before the prompt, as Workbench's does; `watch` returns the events up to the run's end.
 const ackPath='/agents/ti-ack/agent';
@@ -473,4 +430,4 @@ for(const input of ['hi there','ack late','ack fail']){
 }
 const ackMetrics=await(await fetch(base+'/metrics')).text();
 for(const outcome of ['shown','empty','late','failed','skipped'])assert.match(ackMetrics,new RegExp(`agent_ti_progress_total\\{agent="ti-ack",outcome="${outcome}"\\}`),outcome);
-console.log('PASS HTTP smoke: usage, metrics, acknowledgements, flows, background tasks, delegation, compaction, JWT, tenant/user/agent isolation, deduplication, plugin replies, guardrails, tools and tool errors, UTF-16, replay, cancellation, config version, live text and resume');
+console.log('PASS HTTP smoke: usage, metrics, acknowledgements, skills, background tasks, delegation, compaction, JWT, tenant/user/agent isolation, deduplication, plugin replies, guardrails, tools and tool errors, UTF-16, replay, cancellation, config version, live text and resume');

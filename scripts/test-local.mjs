@@ -26,8 +26,7 @@ try{
  await crash('tool-restart');
  await crash('child-restart');
  await crash('task-restart');
- await crash('flow-restart');
- console.log('PASS real process SIGKILL recovery during a model call, an unsafe tool call, a sub-agent, a task and a flow');
+ console.log('PASS real process SIGKILL recovery during a model call, an unsafe tool call, a sub-agent and a task');
 }finally{
  if(app&&app.exitCode===null){await new Promise(done=>{app.once('exit',done);app.kill('SIGTERM');setTimeout(()=>app.kill('SIGKILL'),3000).unref();});}
  fixture.kill('SIGTERM');rmSync(dir,{recursive:true,force:true});

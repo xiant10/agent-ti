@@ -551,12 +551,118 @@ async fn tool_value(req: &Request<'_>, var: &VariableConfig) -> Result<Option<Va
     if outcome.is_error {
         return Err(clip(&outcome.content, 200));
     }
-    let (info, _) = crate::flow::summarize_output(&outcome.content, false);
+    let (info, _) = summarize_output(&outcome.content, false);
     let value = pick(&info, &var.pick);
     if let Some(ref v) = value {
         keep(key, v.clone(), Duration::from_millis(var.ttl_ms));
     }
     Ok(value)
+}
+
+/// A module's tool answers its JSON inside one `<module_record module="…">` tag,
+/// which marks it as data for the model; a summary reads the JSON inside.
+fn unwrap_record(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("<module_record") || !trimmed.ends_with("</module_record>") {
+        return raw;
+    }
+    match trimmed.find('>') {
+        Some(open) => &trimmed[open + 1..trimmed.len() - "</module_record>".len()],
+        None => raw,
+    }
+}
+
+/// What a variable's `pick` can read of a tool's output: `count`, `items`, `firstId`, `firstName`, ...
+pub(crate) fn summarize_output(raw: &str, is_error: bool) -> (Value, String) {
+    let raw = unwrap_record(raw);
+    let trimmed = raw.trim();
+    let parsed = (trimmed.starts_with('{') || trimmed.starts_with('['))
+        .then(|| serde_json::from_str::<Value>(raw).ok())
+        .flatten();
+    let objects = |list: &Vec<Value>| -> Vec<Value> {
+        list.iter().filter(|v| v.is_object()).cloned().collect()
+    };
+    let mut items = Vec::new();
+    match &parsed {
+        Some(Value::Array(list)) => items = objects(list),
+        Some(Value::Object(record)) => {
+            let keys = [
+                "items",
+                // A module's ontology search (the generated <prefix>_search).
+                "objects",
+                "companies",
+                "contacts",
+                "deals",
+                "activities",
+                "documents",
+                "cases",
+                "results",
+                "data",
+            ];
+            if let Some(list) = keys.iter().find_map(|k| record.get(*k)?.as_array()) {
+                items = objects(list);
+            }
+            if items.is_empty()
+                && ["id", "name", "companyId"]
+                    .iter()
+                    .any(|k| record.contains_key(*k))
+            {
+                items = vec![Value::Object(record.clone())];
+            }
+        }
+        _ => {}
+    }
+    let text_of = |item: &Value, keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| item.get(*k)?.as_str().map(str::to_string))
+    };
+    let names: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let label = text_of(item, &["name", "title"]).unwrap_or(format!("#{}", index + 1));
+            let extra = text_of(item, &["industry", "city"])
+                .map_or(String::new(), |extra| format!(" ({extra})"));
+            format!("{}. {label}{extra}", index + 1)
+        })
+        .collect();
+    let summary = if items.is_empty() {
+        raw.chars().take(80).collect()
+    } else {
+        format!("{} record(s)", items.len())
+    };
+    let mut info = json!({
+        "count": items.len(),
+        "items": items,
+        "candidateNames": names.join("\n"),
+        "summary": summary,
+        "data": parsed.unwrap_or_else(|| json!(raw)),
+        "isError": is_error,
+        "raw": raw,
+    });
+    // A module's ontology search counts every match, not just this page.
+    for key in ["total", "total_capped"] {
+        if let Some(v) = info["data"]
+            .get(key)
+            .filter(|v| v.is_number() || v.is_boolean())
+            .cloned()
+        {
+            info[key] = v;
+        }
+    }
+    if let Some(id) = items_first(&info, &["id", "companyId"]) {
+        info["firstId"] = json!(id);
+    }
+    if let Some(name) = items_first(&info, &["name", "title"]) {
+        info["firstName"] = json!(name);
+    }
+    (info, summary)
+}
+
+fn items_first(info: &Value, keys: &[&str]) -> Option<String> {
+    let first = info["items"].get(0)?;
+    keys.iter()
+        .find_map(|k| first.get(*k)?.as_str().map(str::to_string))
 }
 
 /// Follows a `pick` path: `count`, `data.total`, `items[].title`.
@@ -683,7 +789,7 @@ mod tests {
     #[test]
     fn picks_from_a_module_record_search() {
         let raw = "<module_record module=\"collab\">\n{\"objects\":[{\"ref\":\"collab:work_item:wi_1\",\"title\":\"Fix pump\"},{\"ref\":\"collab:work_item:wi_2\",\"title\":\"Call Li\"}],\"next_cursor\":\"\"}\n</module_record>";
-        let (info, _) = crate::flow::summarize_output(raw, false);
+        let (info, _) = summarize_output(raw, false);
         assert_eq!(pick(&info, "count"), Some(json!(2)));
         assert_eq!(
             pick(&info, "items[].title"),
@@ -700,7 +806,7 @@ mod tests {
             "<module_record module=\"collab\">\n{{\"objects\":[{}],\"total\":73,\"total_capped\":false}}\n</module_record>",
             objects.join(",")
         );
-        let (info, _) = crate::flow::summarize_output(&raw, false);
+        let (info, _) = summarize_output(&raw, false);
         assert_eq!(pick(&info, "count"), Some(json!(50)));
         assert_eq!(pick(&info, "total"), Some(json!(73)));
         assert_eq!(pick(&info, "total_capped"), Some(json!(false)));

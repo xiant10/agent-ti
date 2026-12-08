@@ -1,7 +1,7 @@
 //! agent-pi's `agent.json`, read unmodified (agent-pi's `config.ts` is the reference).
 use crate::{ConfigError, Raw, Reader, Result, Snapshot, host::cluster_url, substitute};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -87,8 +87,6 @@ pub struct SkillConfig {
     pub body: String,
     pub files: BTreeMap<String, String>,
     #[serde(default)]
-    pub flow: Option<Value>,
-    #[serde(default)]
     pub source: Option<SkillSource>,
 }
 
@@ -111,8 +109,6 @@ pub struct TenantSkillContent {
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
-    #[serde(default)]
-    pub flow: Option<Value>,
     #[serde(default)]
     pub files: Option<BTreeMap<String, String>>,
 }
@@ -855,23 +851,10 @@ pub fn load_agent(
             let content = snapshot.read_text(&skill_file)?;
             let mut skill = parse_skill(&skill_file, &content)?;
             let prefix = format!("{subdir}/");
-            let flow_file = format!("{dir}/{subdir}/flow.json");
-            if list
-                .iter()
-                .any(|item| *item == format!("{subdir}/flow.json"))
-            {
-                let flow_content = snapshot.read_text(&flow_file)?;
-                let flow = serde_json::from_str::<Value>(&flow_content)
-                    .map_err(|e| e.to_string())
-                    .and_then(|value| crate::flow::validate_skill_flow(&value));
-                match flow {
-                    Ok((_, flow)) => skill.flow = Some(flow),
-                    Err(e) => return r.fail("skillsDir", &format!("{flow_file}: {e}")),
-                }
-            }
             for item in &list {
                 if let Some(sub_path) = item.strip_prefix(&prefix)
                     && sub_path != "SKILL.md"
+                    // A skill workflow was removed; an old one is ignored, not read as a file.
                     && sub_path != "flow.json"
                 {
                     let file_name = sub_path.split('/').next_back().unwrap_or(sub_path);
@@ -1554,12 +1537,6 @@ pub fn parse_skill(file: &str, content: &str) -> Result<SkillConfig> {
         keywords,
         body: body.clone(),
         files: BTreeMap::new(),
-        flow: Some(crate::flow::synthesize_skill_flow(
-            name,
-            description,
-            &tools,
-            &body,
-        )),
         tools,
         source: None,
     })
@@ -1594,9 +1571,6 @@ pub fn pattern_matches_glob(pattern: &str, text: &str) -> bool {
     }
     true
 }
-
-/// Longest pattern a tenant flow's extract step may run, as control also checks.
-const MAX_PATTERN: usize = 200;
 
 pub fn tool_allowed_by_skill(tool: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
@@ -1642,60 +1616,7 @@ pub fn is_valid_reference_file_path(path: &str) -> bool {
     true
 }
 
-fn check_patterns(flow: &Value) -> std::result::Result<(), String> {
-    let parsed: crate::flow::SkillFlow =
-        serde_json::from_value(flow.clone()).map_err(|e| e.to_string())?;
-    for node in &parsed.nodes {
-        for (field, spec) in node.extract.iter().flatten() {
-            if crate::flow::extract_field(spec)?
-                .pattern
-                .is_some_and(|p| p.encode_utf16().count() > MAX_PATTERN)
-            {
-                return Err(format!(
-                    "step {}: the pattern for {field} is longer than {MAX_PATTERN} characters",
-                    node.id
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A tenant's flow with its ID set to the skill's, checked, every tool it names being allowed.
-fn tenant_flow(
-    name: &str,
-    flow: &Value,
-    tools: &[String],
-    what: &str,
-) -> std::result::Result<Value, String> {
-    let mut named = flow.clone();
-    if !named.is_object() {
-        return Err(format!("skill {name}: a flow must be an object"));
-    }
-    named["id"] = json!(name);
-    let (called, valid) = crate::flow::validate_skill_flow(&named)?;
-    for tool in &called {
-        if !tool_allowed_by_skill(tool, tools) {
-            let listed = if tools.is_empty() {
-                "none".to_string()
-            } else {
-                tools.join(", ")
-            };
-            return Err(format!(
-                "skill {name}: tool \"{tool}\" isn't {what} ({listed})"
-            ));
-        }
-    }
-    check_patterns(&valid)?;
-    Ok(valid)
-}
-
-/// Checks an override's flow against the built-in skill it changes. Its tools must be the built-in's.
-pub fn override_flow(base: &SkillConfig, flow: &Value) -> std::result::Result<Value, String> {
-    tenant_flow(&base.name, flow, &base.tools, "one of the skill's tools")
-}
-
-/// Builds a tenant's own skill. Its flow may only call tools the skill lists.
+/// Builds a tenant's own skill. A `flow` stored in an old version is ignored.
 pub fn custom_skill(
     name: &str,
     content: &TenantSkillContent,
@@ -1707,10 +1628,6 @@ pub fn custom_skill(
     }
     let tools = content.tools.clone().unwrap_or_default();
     let body = content.body.clone().unwrap_or_default();
-    let flow = match &content.flow {
-        Some(flow) => tenant_flow(name, flow, &tools, "in the skill's tools")?,
-        None => crate::flow::synthesize_skill_flow(name, description, &tools, &body),
-    };
     let files = content.files.clone().unwrap_or_default();
     if let Some(path) = files.keys().find(|p| !is_valid_reference_file_path(p)) {
         return Err(format!(
@@ -1724,14 +1641,13 @@ pub fn custom_skill(
         keywords: content.keywords.clone().unwrap_or_default(),
         body,
         files,
-        flow: Some(flow),
         source,
     })
 }
 
-/// The built-in skills with a tenant's records applied. A record that fails its checks is skipped,
-/// so the built-in stays: control can't make these checks, because it doesn't know this image's
-/// skills.
+/// The built-in skills with the tenant's own skills added. A record that fails its checks, or isn't
+/// a custom skill, is skipped, so a built-in of that name stays: control can't make these checks,
+/// because it doesn't know this image's skills.
 pub fn apply_tenant_skills(
     base: &[SkillConfig],
     records: &[TenantSkillRecord],
@@ -1748,20 +1664,9 @@ pub fn apply_tenant_skills(
         };
         let builtin = base.iter().find(|b| b.name == record.name);
         let applied = match record.kind.as_str() {
-            "override" => match (builtin, &record.content.flow) {
-                (None, _) => Err("there's no built-in skill of that name".to_string()),
-                (_, None) => Err("an override needs a workflow".to_string()),
-                (Some(builtin), Some(flow)) => {
-                    override_flow(builtin, flow).map(|flow| SkillConfig {
-                        flow: Some(flow),
-                        source: Some(source),
-                        ..builtin.clone()
-                    })
-                }
-            },
             "custom" if builtin.is_some() => Err("a built-in skill has that name".to_string()),
             "custom" => custom_skill(&record.name, &record.content, Some(source)),
-            kind => Err(format!("unknown skill kind: {kind}")),
+            kind => Err(format!("only custom skills apply, not {kind}")),
         };
         match applied {
             Ok(skill) => {
@@ -1864,36 +1769,7 @@ mod tests {
             keywords: vec![],
             body: "Built-in weather instructions.".into(),
             files: BTreeMap::new(),
-            flow: Some(serde_json::json!({
-                "nodes": [
-                    { "id": "start", "kind": "start" },
-                    { "id": "reply", "kind": "llm_reply" }
-                ]
-            })),
             source: None,
-        };
-
-        let override_rec = TenantSkillRecord {
-            name: "weather".into(),
-            kind: "override".into(),
-            version: 1,
-            digest: "sha256:1".into(),
-            content: TenantSkillContent {
-                description: None,
-                body: None,
-                tools: None,
-                keywords: None,
-                flow: Some(serde_json::json!({
-                    "title": "Acme weather",
-                    "nodes": [
-                        { "id": "start", "kind": "start" },
-                        { "id": "call", "kind": "tool", "call": { "tool": "crm_get_forecast" } },
-                        { "id": "reply", "kind": "llm_reply" }
-                    ],
-                    "edges": []
-                })),
-                files: None,
-            },
         };
 
         let mut files = BTreeMap::new();
@@ -1908,28 +1784,21 @@ mod tests {
                 body: Some("Ask for the VIP account number first.".into()),
                 tools: Some(vec!["crm:get_forecast".into()]),
                 keywords: Some(vec!["vip".into()]),
-                flow: None,
                 files: Some(files),
             },
         };
 
         let mut skipped = Vec::new();
-        let view = apply_tenant_skills(
-            std::slice::from_ref(&weather),
-            &[override_rec, vip],
-            |rec, reason| skipped.push(format!("{}: {reason}", rec.name)),
-        );
+        let view = apply_tenant_skills(std::slice::from_ref(&weather), &[vip], |rec, reason| {
+            skipped.push(format!("{}: {reason}", rec.name))
+        });
         assert!(skipped.is_empty(), "unexpected skips: {skipped:?}");
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].name, "vip-intake");
-        assert_eq!(view[1].name, "weather");
-
-        let weather_view = &view[1];
-        assert_eq!(weather_view.body, weather.body);
-        assert_eq!(weather_view.flow.as_ref().unwrap()["title"], "Acme weather");
-        assert_eq!(weather_view.source.as_ref().unwrap().digest, "sha256:1");
+        assert_eq!(view[1], weather);
 
         let vip_view = &view[0];
+        assert_eq!(vip_view.source.as_ref().unwrap().digest, "sha256:v");
         assert_eq!(
             read_skill_file(vip_view, "refs/tiers.md").unwrap(),
             "Tier A: over 1M ARR."
@@ -1943,6 +1812,33 @@ mod tests {
         assert!(read_skill_file(vip_view, "refs/other.md").is_err());
     }
 
+    /// A version stored before skill workflows were removed still loads, its `flow` ignored.
+    #[test]
+    fn test_a_stored_flow_is_ignored() {
+        let record: TenantSkillRecord = serde_json::from_value(serde_json::json!({
+            "name": "vip-intake",
+            "kind": "custom",
+            "version": 3,
+            "digest": "sha256:old",
+            "content": {
+                "description": "VIP intake",
+                "body": "Ask for the account number.",
+                "tools": ["crm:get_forecast"],
+                "flow": { "id": "vip-intake", "mode": "deterministic", "nodes": [{ "id": "start", "kind": "start" }], "edges": [] }
+            }
+        }))
+        .unwrap();
+        let mut skipped = Vec::new();
+        let view = apply_tenant_skills(&[], &[record], |rec, reason| {
+            skipped.push(format!("{}: {reason}", rec.name))
+        });
+        assert!(skipped.is_empty(), "unexpected skips: {skipped:?}");
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].body, "Ask for the account number.");
+        let listed = serde_json::to_value(&view[0]).unwrap();
+        assert!(listed.get("flow").is_none());
+    }
+
     #[test]
     fn test_apply_tenant_skills_validation_skips() {
         let weather = SkillConfig {
@@ -1952,32 +1848,17 @@ mod tests {
             keywords: vec![],
             body: "Built-in weather instructions.".into(),
             files: BTreeMap::new(),
-            flow: None,
             source: None,
         };
 
-        let bad_tool_override = TenantSkillRecord {
+        // An override could only change a built-in's workflow; one reaching a harness is ignored.
+        let old_override = TenantSkillRecord {
             name: "weather".into(),
             kind: "override".into(),
             version: 1,
             digest: "sha256:1".into(),
             content: TenantSkillContent {
-                flow: Some(serde_json::json!({
-                    "nodes": [
-                        { "id": "call", "kind": "tool", "call": { "tool": "delete_everything" } }
-                    ]
-                })),
-                ..Default::default()
-            },
-        };
-
-        let missing_override = TenantSkillRecord {
-            name: "missing".into(),
-            kind: "override".into(),
-            version: 1,
-            digest: "sha256:1".into(),
-            content: TenantSkillContent {
-                flow: Some(serde_json::json!({ "nodes": [] })),
+                body: Some("Overridden.".into()),
                 ..Default::default()
             },
         };
@@ -1989,22 +1870,6 @@ mod tests {
             digest: "sha256:1".into(),
             content: TenantSkillContent {
                 description: Some("colliding".into()),
-                ..Default::default()
-            },
-        };
-
-        let bad_regex = TenantSkillRecord {
-            name: "bad-regex".into(),
-            kind: "custom".into(),
-            version: 1,
-            digest: "sha256:1".into(),
-            content: TenantSkillContent {
-                description: Some("bad regex".into()),
-                flow: Some(serde_json::json!({
-                    "nodes": [
-                        { "id": "step1", "extract": { "q": { "pattern": "a".repeat(201) } } }
-                    ]
-                })),
                 ..Default::default()
             },
         };
@@ -2026,16 +1891,11 @@ mod tests {
         let mut skipped = Vec::new();
         let view = apply_tenant_skills(
             std::slice::from_ref(&weather),
-            &[
-                bad_tool_override,
-                missing_override,
-                colliding_custom,
-                bad_regex,
-                bad_path,
-            ],
+            &[old_override, colliding_custom, bad_path],
             |rec, reason| skipped.push(format!("{}: {reason}", rec.name)),
         );
         assert_eq!(view, vec![weather]);
-        assert_eq!(skipped.len(), 5);
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped[0].contains("only custom skills apply"));
     }
 }

@@ -20,64 +20,23 @@ fn make_weather_skill() -> SkillConfig {
         keywords: vec![],
         body: "Built-in weather instructions.".into(),
         files: BTreeMap::new(),
-        flow: Some(json!({
-            "id": "weather",
-            "title": "Weather",
-            "mode": "guided",
-            "nodes": [
-                { "id": "start", "kind": "start", "label": "Start" },
-                { "id": "call", "kind": "tool", "label": "Call", "call": { "tool": "crm:get_forecast" } },
-                { "id": "reply", "kind": "llm_reply", "label": "Reply" }
-            ],
-            "edges": [
-                { "id": "e1", "source": "start", "target": "call" },
-                { "id": "e2", "source": "call", "target": "reply" }
-            ]
-        })),
         source: None,
     }
 }
 
-fn make_override(title: &str, tool: Option<&str>, version: u64) -> TenantSkillRecord {
-    let nodes = if let Some(t) = tool {
-        vec![
-            json!({ "id": "start", "kind": "start", "label": "Start" }),
-            json!({ "id": "call", "kind": "tool", "label": "Call", "call": { "tool": t } }),
-            json!({ "id": "reply", "kind": "llm_reply", "label": "Reply" }),
-        ]
-    } else {
-        vec![
-            json!({ "id": "start", "kind": "start", "label": "Start" }),
-            json!({ "id": "reply", "kind": "llm_reply", "label": "Reply" }),
-        ]
-    };
-    let edges = if tool.is_some() {
-        vec![
-            json!({ "id": "e1", "source": "start", "target": "call" }),
-            json!({ "id": "e2", "source": "call", "target": "reply" }),
-        ]
-    } else {
-        vec![json!({ "id": "e1", "source": "start", "target": "reply" })]
-    };
-
+/// The tenant's own skill, whose instructions change from version to version.
+fn make_notes(body: &str, version: u64) -> TenantSkillRecord {
     TenantSkillRecord {
-        name: "weather".into(),
-        kind: "override".into(),
+        name: "acme-notes".into(),
+        kind: "custom".into(),
         version,
         digest: format!("sha256:{version}"),
         content: TenantSkillContent {
-            description: None,
-            body: None,
+            description: Some("Acme notes".into()),
+            body: Some(body.into()),
             tools: None,
             keywords: None,
             files: None,
-            flow: Some(json!({
-                "id": "weather",
-                "title": title,
-                "mode": "guided",
-                "nodes": nodes,
-                "edges": edges,
-            })),
         },
     }
 }
@@ -99,7 +58,6 @@ fn make_vip_skill() -> TenantSkillRecord {
             tools: Some(vec!["crm:get_forecast".into()]),
             keywords: Some(vec!["vip".into()]),
             files: Some(files),
-            flow: None,
         },
     }
 }
@@ -107,26 +65,26 @@ fn make_vip_skill() -> TenantSkillRecord {
 #[test]
 fn test_apply_tenant_skills_and_reference_files() {
     let weather = make_weather_skill();
-    let override_rec = make_override("Acme weather", Some("crm:get_forecast"), 1);
+    let notes = make_notes("Acme weather", 1);
     let vip_rec = make_vip_skill();
 
     let view = apply_tenant_skills(
         std::slice::from_ref(&weather),
-        &[override_rec, vip_rec.clone()],
+        &[notes, vip_rec.clone()],
         |_, _| {},
     );
-    assert_eq!(view.len(), 2);
-    assert_eq!(view[0].name, "vip-intake");
-    assert_eq!(view[1].name, "weather");
+    assert_eq!(view.len(), 3);
+    assert_eq!(view[0].name, "acme-notes");
+    assert_eq!(view[1].name, "vip-intake");
+    assert_eq!(view[2], weather);
 
-    let changed = &view[1];
-    assert_eq!(changed.flow.as_ref().unwrap()["title"], "Acme weather");
-    assert_eq!(changed.body, weather.body);
-    assert_eq!(changed.source.as_ref().unwrap().kind, "override");
-    assert_eq!(changed.source.as_ref().unwrap().version, 1);
+    let added = &view[0];
+    assert_eq!(added.body, "Acme weather");
+    assert_eq!(added.source.as_ref().unwrap().kind, "custom");
+    assert_eq!(added.source.as_ref().unwrap().version, 1);
 
     // Test reference files
-    let vip = &view[0];
+    let vip = &view[1];
     assert_eq!(
         read_skill_file(vip, "refs/tiers.md").unwrap(),
         "Tier A: over 1M ARR."
@@ -140,16 +98,15 @@ fn test_apply_tenant_skills_and_reference_files() {
     assert!(read_skill_file(vip, "refs/../refs/tiers.md").is_err());
     assert!(read_skill_file(vip, "refs/other.md").is_err());
 
-    // Test validation skips
+    // Records that don't apply are skipped, and the built-in stays.
     let mut skipped = Vec::new();
-    let bad_regex_nodes = vec![json!({
-        "id": "start",
-        "kind": "extract",
-        "label": "x",
-        "extract": { "q": { "pattern": "a".repeat(201) } }
-    })];
     let bad_records = vec![
-        make_override("Calls anything", Some("delete_everything"), 2),
+        // An override could only change a built-in's workflow, which skills no longer have.
+        TenantSkillRecord {
+            kind: "override".into(),
+            name: "weather".into(),
+            ..make_notes("Overridden", 2)
+        },
         TenantSkillRecord {
             name: "weather".into(),
             kind: "custom".into(),
@@ -158,59 +115,13 @@ fn test_apply_tenant_skills_and_reference_files() {
             content: vip_rec.content.clone(),
         },
         TenantSkillRecord {
-            name: "missing".into(),
-            kind: "override".into(),
-            version: 1,
-            digest: "x".into(),
-            content: TenantSkillContent {
-                description: None,
-                body: None,
-                tools: None,
-                keywords: None,
-                files: None,
-                flow: Some(
-                    json!({ "id": "missing", "title": "No such skill", "mode": "guided", "nodes": [], "edges": [] }),
-                ),
-            },
-        },
-        TenantSkillRecord {
-            name: "vip-bad".into(),
+            name: "no-description".into(),
             kind: "custom".into(),
             version: 1,
             digest: "x".into(),
             content: TenantSkillContent {
-                description: Some("Bad".into()),
-                body: None,
-                tools: Some(vec!["crm:get_forecast".into()]),
-                keywords: None,
-                files: None,
-                flow: Some(json!({
-                    "id": "vip-bad",
-                    "title": "Bad",
-                    "mode": "guided",
-                    "nodes": [{ "id": "c", "kind": "tool", "label": "call", "call": { "tool": "delete_everything" } }],
-                    "edges": []
-                })),
-            },
-        },
-        TenantSkillRecord {
-            name: "vip-regex".into(),
-            kind: "custom".into(),
-            version: 1,
-            digest: "x".into(),
-            content: TenantSkillContent {
-                description: Some("Regex".into()),
-                body: None,
-                tools: None,
-                keywords: None,
-                files: None,
-                flow: Some(json!({
-                    "id": "vip-regex",
-                    "title": "Regex",
-                    "mode": "guided",
-                    "nodes": bad_regex_nodes,
-                    "edges": []
-                })),
+                body: Some("Body only.".into()),
+                ..Default::default()
             },
         },
     ];
@@ -222,9 +133,35 @@ fn test_apply_tenant_skills_and_reference_files() {
             skipped.push(format!("{}: {reason}", rec.name));
         },
     );
-    assert_eq!(view2.len(), 1);
-    assert_eq!(view2[0].name, "weather");
-    assert_eq!(skipped.len(), 5);
+    assert_eq!(view2, vec![weather]);
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+}
+
+/// A version published before skill workflows were removed still loads, its `flow` ignored.
+#[test]
+fn test_a_stored_flow_is_ignored() {
+    let record: TenantSkillRecord = serde_json::from_value(json!({
+        "name": "acme-notes",
+        "kind": "custom",
+        "version": 4,
+        "digest": "sha256:4",
+        "content": {
+            "description": "Acme notes",
+            "body": "Acme weather",
+            "flow": {
+                "id": "acme-notes",
+                "mode": "deterministic",
+                "nodes": [{ "id": "call", "kind": "tool", "call": { "tool": "delete_everything" } }],
+                "edges": []
+            }
+        }
+    }))
+    .unwrap();
+    let view = apply_tenant_skills(&[make_weather_skill()], &[record], |rec, reason| {
+        panic!("{} skipped: {reason}", rec.name)
+    });
+    assert_eq!(view[0].name, "acme-notes");
+    assert_eq!(view[0].body, "Acme weather");
 }
 
 #[tokio::test]
@@ -238,17 +175,17 @@ async fn test_turn_pins() {
     assert_eq!(read1.len(), 1);
     assert_eq!(read1[0].name, "weather");
 
-    let override_rec = make_override("Acme weather v2", Some("crm:get_forecast"), 2);
-    let view = apply_tenant_skills(std::slice::from_ref(&weather), &[override_rec], |_, _| {});
+    let notes = make_notes("Acme weather v2", 2);
+    let view = apply_tenant_skills(std::slice::from_ref(&weather), &[notes], |_, _| {});
     pins.pin("sess_2", Arc::new(view), None).await;
 
     // sess_1 still has its pinned skills
     let read1_again = pins.get("sess_1").await.unwrap();
-    assert_eq!(read1_again[0].flow.as_ref().unwrap()["title"], "Weather");
+    assert_eq!(read1_again.len(), 1);
 
     // sess_2 has v2
     let read2 = pins.get("sess_2").await.unwrap();
-    assert_eq!(read2[0].flow.as_ref().unwrap()["title"], "Acme weather v2");
+    assert_eq!(read2[0].body, "Acme weather v2");
 }
 
 type ControlCall = (String, Option<String>);
@@ -364,8 +301,7 @@ async fn handle_control_changes(
 
 #[tokio::test]
 async fn test_running_agent_tenant_skills() {
-    let _weather = make_weather_skill();
-    let override_v1 = make_override("Acme weather", Some("crm:get_forecast"), 1);
+    let notes_v1 = make_notes("Acme weather", 1);
     let vip = make_vip_skill();
 
     // 1. Mock Control Plane
@@ -374,7 +310,7 @@ async fn test_running_agent_tenant_skills() {
         .skills
         .lock()
         .unwrap()
-        .insert("ten_acme".into(), vec![override_v1.clone(), vip.clone()]);
+        .insert("ten_acme".into(), vec![notes_v1.clone(), vip.clone()]);
     let draft_record = TenantSkillRecord {
         name: "vip-intake".into(),
         kind: "custom".into(),
@@ -386,7 +322,6 @@ async fn test_running_agent_tenant_skills() {
             tools: Some(vec!["crm:get_forecast".into()]),
             keywords: Some(vec!["vip".into()]),
             files: vip.content.files.clone(),
-            flow: None,
         },
     };
     control_state
@@ -559,6 +494,7 @@ async fn test_running_agent_tenant_skills() {
     std::fs::create_dir_all(&weather_dir).unwrap();
     let weather_md = "---\nname: weather\ndescription: Weather forecasts\ntools: [\"crm:get_forecast\"]\nkeywords: []\n---\nBuilt-in weather instructions.";
     std::fs::write(weather_dir.join("SKILL.md"), weather_md).unwrap();
+    // A workflow from before they were removed: ignored, and not read as a reference file.
     let weather_flow = json!({
         "id": "weather",
         "title": "Weather",
@@ -613,14 +549,11 @@ async fn test_running_agent_tenant_skills() {
         "CALLS TO CONTROL: {:?}",
         control_state.calls.lock().unwrap()
     );
-    assert_eq!(acme_skills.len(), 2);
-    assert_eq!(acme_skills[0].name, "vip-intake");
-    assert_eq!(acme_skills[1].name, "weather");
-    assert_eq!(
-        acme_skills[1].flow.as_ref().unwrap()["title"],
-        "Acme weather"
-    );
-    assert_eq!(acme_skills[1].source.as_ref().unwrap().kind, "override");
+    assert_eq!(acme_skills.len(), 3);
+    assert_eq!(acme_skills[0].name, "acme-notes");
+    assert_eq!(acme_skills[0].body, "Acme weather");
+    assert_eq!(acme_skills[1].name, "vip-intake");
+    assert_eq!(acme_skills[2].name, "weather");
 
     let globex_skills = agent
         .tenant_skills
@@ -630,7 +563,10 @@ async fn test_running_agent_tenant_skills() {
         .await;
     assert_eq!(globex_skills.len(), 1);
     assert_eq!(globex_skills[0].name, "weather");
-    assert_eq!(globex_skills[0].flow.as_ref().unwrap()["title"], "Weather");
+    assert!(
+        globex_skills[0].files.is_empty(),
+        "flow.json read as a file"
+    );
 
     // Test instructions rendering
     let acme_instr = agent.render_instructions("chat", &acme_skills, None);
@@ -649,8 +585,8 @@ async fn test_running_agent_tenant_skills() {
         .unwrap()
         .with_draft(Some("ten_acme"), "ada", "vip-intake")
         .await;
-    assert_eq!(draft_skills.len(), 2);
-    assert_eq!(draft_skills[0].description, "VIP intake (draft)");
+    assert_eq!(draft_skills.len(), 3);
+    assert_eq!(draft_skills[1].description, "VIP intake (draft)");
     let draft_instr = agent
         .render_instructions("chat", &draft_skills, None)
         .join("\n");
@@ -663,15 +599,15 @@ async fn test_running_agent_tenant_skills() {
         .unwrap()
         .with_draft(Some("ten_acme"), "bob", "vip-intake")
         .await;
-    assert_eq!(bob_draft_skills[0].description, "VIP intake");
+    assert_eq!(bob_draft_skills[1].description, "VIP intake");
 
     // Test Change Feed invalidation
-    let override_v2 = make_override("Acme weather v2", Some("crm:get_forecast"), 2);
+    let notes_v2 = make_notes("Acme weather v2", 2);
     control_state
         .skills
         .lock()
         .unwrap()
-        .insert("ten_acme".into(), vec![override_v2, vip.clone()]);
+        .insert("ten_acme".into(), vec![notes_v2, vip.clone()]);
     control_state
         .changes
         .lock()
@@ -691,7 +627,7 @@ async fn test_running_agent_tenant_skills() {
             .unwrap()
             .for_tenant(Some("ten_acme"))
             .await;
-        if s[1].flow.as_ref().unwrap()["title"] == "Acme weather v2" {
+        if s[0].body == "Acme weather v2" {
             updated = true;
             break;
         }
@@ -703,10 +639,11 @@ async fn test_running_agent_tenant_skills() {
 #[tokio::test]
 async fn test_restart_during_outage_starts_from_the_copy_on_disk() {
     let control_state = MockControlState::default();
-    control_state.skills.lock().unwrap().insert(
-        "ten_acme".into(),
-        vec![make_override("Acme weather", None, 1)],
-    );
+    control_state
+        .skills
+        .lock()
+        .unwrap()
+        .insert("ten_acme".into(), vec![make_notes("Acme weather", 1)]);
     let control_app = Router::new()
         .route("/v1/runtime/skills", get(handle_control_skills))
         .route(
@@ -742,14 +679,7 @@ async fn test_restart_during_outage_starts_from_the_copy_on_disk() {
             "skills",
         ))
     };
-    let title = |skills: &[SkillConfig]| {
-        skills[0]
-            .flow
-            .as_ref()
-            .and_then(|f| f["title"].as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
+    let title = |skills: &[SkillConfig]| skills[0].body.clone();
 
     let before = start();
     assert_eq!(
@@ -767,7 +697,7 @@ async fn test_restart_during_outage_starts_from_the_copy_on_disk() {
     // A tenant never read gets the built-in skills.
     assert_eq!(
         title(&after.for_tenant(Some("ten_globex")).await),
-        "Weather"
+        "Built-in weather instructions."
     );
 
     // Back up, the first check is conditional on the saved copy.

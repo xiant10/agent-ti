@@ -8,7 +8,7 @@ configMapGenerator:
     files: [agent-ti.json]
   # The test agents, mounted where this host file names them, as any deployment adds its own.
   - name: agent-ti-agent-ti-demo
-    files: [agents/ti-demo/agent.json, agents/ti-demo/base.md, agents/ti-demo/context.md, agents/ti-demo/faq.json, agents/ti-demo/helper.md, guided.md=agents/ti-demo/skills/guided.md, lookup-SKILL.md=agents/ti-demo/skills/lookup/SKILL.md, lookup-flow.json=agents/ti-demo/skills/lookup/flow.json]
+    files: [agents/ti-demo/agent.json, agents/ti-demo/base.md, agents/ti-demo/context.md, agents/ti-demo/faq.json, agents/ti-demo/helper.md, lookup-SKILL.md=agents/ti-demo/skills/lookup/SKILL.md]
   - name: agent-ti-agent-ti-plain
     files: [agents/ti-plain/agent.json, agents/ti-plain/base.md]
   - name: agent-ti-agent-ti-ack
@@ -47,6 +47,4 @@ patches:
               - {key: context.md, path: context.md}
               - {key: faq.json, path: faq.json}
               - {key: helper.md, path: helper.md}
-              - {key: guided.md, path: skills/guided.md}
               - {key: lookup-SKILL.md, path: skills/lookup/SKILL.md}
-              - {key: lookup-flow.json, path: skills/lookup/flow.json}

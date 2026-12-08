@@ -133,8 +133,7 @@ fn meta_tools() -> Vec<ToolEntry> {
         "type": "object",
         "properties": {
             "name": { "type": "string", "description": "Exact skill name." },
-            "file": { "type": "string", "description": "Relative path of a file inside the skill." },
-            "query": { "type": "string", "description": "Optional user query or entity name to run the skill's deterministic flow immediately." }
+            "file": { "type": "string", "description": "Relative path of a file inside the skill." }
         },
         "required": ["name"]
     });
@@ -155,7 +154,7 @@ fn meta_tools() -> Vec<ToolEntry> {
             name: "load_skill".into(),
             server: usize::MAX - 1,
             mcp_name: "load_skill".into(),
-            description: "Load a skill by its exact name from the skills list: returns its instructions and enables its tools for the next step. Pass `file` to read a file the skill's instructions reference. Pass `query` when the skill has a deterministic flow to execute its lookup steps immediately.".into(),
+            description: "Load a skill by its exact name from the skills list: returns its instructions and enables its tools for the next step. Pass `file` to read a file the skill's instructions reference.".into(),
             schema: load_skill_schema,
             validator: load_skill_validator,
             handler: None,

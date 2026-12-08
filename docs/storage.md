@@ -121,10 +121,6 @@ Which summary a run starts from is its `context` step, so a replay after a resta
 
 Each step the supervisor takes is one transaction, and every message has a request key that names its cause, so a restart repeats nothing: an input settled and its report queued commit together, and a wake is an ordinary command deduped by its key. A report that an interrupt withdraws before it was placed comes back as a note under `<key>:note`. A note is placed only when the session has no work running or queued, checked in the same transaction as the write, so it can't land between a run's input and the request that run makes. Deadlines are stored, so time a process is down counts toward them, as in agent-pi.
 
-## Flows
-
-`sessions.flow` holds the trace of the skill flow a session last ran; each change also commits a `flow.updated` event carrying the whole trace. A flow runs inside `load_skill`, which a restart runs again, so each of its tool calls is its own step, `<load_skill's step>:flow:<node>` (or `:<node>:<item>` for a parallel call), unsafe like any MCP call. After a crash a finished call's result is reused and a cut-off call comes back as `interrupted`, so what the flow reads next is what it read before. If the skill changed in between and the arguments differ, the step's digest no longer matches and that call fails as a tool error.
-
 ## Connections
 
 On Postgres, eight connections per store, shared by reads and writes, plus one listening for notices and, on the replica that ships, one holding the shipping lock. On SQLite, one writer connection and four read-only ones per store. Under WAL, readers don't wait for the writer or each other, and they see every committed transaction. Commits still go one at a time, which is what bounds a store's throughput (see the [measurements](records/validation.md#2026-11-05-step-12-operations)).

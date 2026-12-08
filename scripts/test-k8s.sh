@@ -74,7 +74,6 @@ crash restart
 crash tool-restart
 crash child-restart
 crash task-restart
-crash flow-restart
 cat "$artifact_dir/recovery.txt"
 kubectl --context "$context" -n agent-ti-test get pods,pvc -o wide > "$artifact_dir/resources.txt"
 kubectl --context "$context" -n agent-ti-test logs agent-ti-0 > "$artifact_dir/runtime.log"

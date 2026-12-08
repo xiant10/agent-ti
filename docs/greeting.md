@@ -92,7 +92,7 @@ In `agent.json`, at the top level, because calls reuse the conversation's own pr
 {{user.name ?? "the caller"}}
 ```
 
-The flow template syntax (`{{ }}`) plus a quoted default after `??`. No conditions or loops: the model handles a missing value or a zero, and a fixed text uses alternatives. A name is `namespace.field`, lowercase letters, digits and `_`, with `camelCase` fields allowed. Only variables a text actually names are looked up.
+The `{{ }}` template syntax plus a quoted default after `??`. No conditions or loops: the model handles a missing value or a zero, and a fixed text uses alternatives. A name is `namespace.field`, lowercase letters, digits and `_`, with `camelCase` fields allowed. Only variables a text actually names are looked up.
 
 ### Sources
 
@@ -107,7 +107,7 @@ The flow template syntax (`{{ }}`) plus a quoted default after `??`. No conditio
 | `client` | anything the client sent, such as `client.screen` | `session.greet`'s `client`, which the voice worker copies from the caller's `t10.client.*` room attributes |
 | any other | as configured | a tool variable in `variables`, or a plugin's namespace |
 
-**Tool variables** call one of the agent's tools as the caller. `args` are the tool's arguments. `pick` takes a field of the result after the flow summary (`count`, `items`, `firstName` …), which reads the JSON inside a module's `<module_record>` tag and takes a search's `objects` as its items; `[]` maps over a list (`items[].title`). `ttlMs` (default 60000, 0 to 600000) caches the value per tenant and user. A tool variable's namespace can't be a built-in one.
+**Tool variables** call one of the agent's tools as the caller. `args` are the tool's arguments. `pick` takes a field of the result's summary (`count`, `items`, `firstName` …), which reads the JSON inside a module's `<module_record>` tag and takes a search's `objects` as its items; `[]` maps over a list (`items[].title`). `ttlMs` (default 60000, 0 to 600000) caches the value per tenant and user. A tool variable's namespace can't be a built-in one.
 
 **Plugins** add namespaces with `variable_namespaces()` and answer `resolve_variables(ctx, names)`.
 

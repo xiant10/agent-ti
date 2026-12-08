@@ -4,7 +4,6 @@ use crate::{
     adapters,
     agents::{Agent, ToolEntry},
     compaction,
-    flow::FlowRunTrace,
     server::Host,
 };
 use agent_ti_core::*;
@@ -414,9 +413,6 @@ impl ModelPort for Journal {
                     tokens,
                 );
             }
-            if reply.message.tool_calls.is_empty() {
-                self.move_flow(crate::flow::complete_after_answer).await;
-            }
             Ok(reply)
         })
     }
@@ -435,22 +431,6 @@ impl Journal {
             .mcp_servers
             .get(tool.server)
             .map_or("agent", |server| server.name.as_str())
-    }
-    /// Changes the session's running flow trace, if it has one. The trace is a picture of the run;
-    /// failing to draw it doesn't stop the run.
-    async fn move_flow(&self, change: impl FnOnce(&mut FlowRunTrace) + Send) {
-        let moved = self
-            .agent
-            .store
-            .advance_flow(&self.work.scope, &self.work.session_id, |value| {
-                let mut trace: FlowRunTrace = serde_json::from_value(value).ok()?;
-                change(&mut trace);
-                serde_json::to_value(trace).ok()
-            })
-            .await;
-        if let Err(e) = moved {
-            tracing::warn!(session_id = %self.work.session_id, error = ?e, "flow trace not updated");
-        }
     }
     /// Runs a tool of the catalog: a plugin's, a tenant connector's or an MCP server's.
     async fn call_entry(&self, tool: &ToolEntry, arguments: Value) -> ToolOutcome {
@@ -569,69 +549,7 @@ impl Journal {
                 )),
             })
     }
-    /// What `load_skill` adds for a skill's flow: a deterministic flow given a query runs now and
-    /// returns what it found; any other starts a trace for the model's own tool calls to move.
-    async fn run_skill_flow(
-        &self,
-        step: &str,
-        skill: &agent_ti_config::SkillConfig,
-        flow: &Value,
-        query: Option<&str>,
-        has_tools: bool,
-    ) -> Result<String, String> {
-        let flow: agent_ti_config::flow::SkillFlow =
-            serde_json::from_value(flow.clone()).map_err(|e| e.to_string())?;
-        if let Some(query) = query.filter(|_| flow.mode == "deterministic" && has_tools) {
-            let host = SkillFlowHost {
-                journal: self,
-                step,
-            };
-            let result =
-                crate::flow::execute_flow(&flow, query, crate::flow::language_of(query), &host)
-                    .await?;
-            return Ok(match (result.immediate_reply, result.evidence) {
-                (Some(reply), _) if result.status == "needs_input" => {
-                    format!("\n\n<flow_needs_input>\n{reply}\n</flow_needs_input>")
-                }
-                (_, Some(evidence)) => format!("\n\n{evidence}"),
-                _ => String::new(),
-            });
-        }
-        let trace = crate::flow::guided_trace(&flow, &skill.name);
-        self.save_flow(trace).await;
-        Ok(String::new())
-    }
-    async fn save_flow(&self, trace: FlowRunTrace) {
-        let saved = match serde_json::to_value(trace) {
-            Ok(value) => {
-                self.agent
-                    .store
-                    .set_flow(&self.work.scope, &self.work.session_id, value)
-                    .await
-            }
-            Err(_) => Err(agent_ti_store::StoreError::Invalid),
-        };
-        if let Err(e) = saved {
-            tracing::warn!(session_id = %self.work.session_id, error = ?e, "flow trace not saved");
-        }
-    }
-    /// A flow's tool, by the name the flow gives it: the catalog's name, or an MCP tool's on any
-    /// server. Only what this tenant may use is found.
-    async fn flow_tool(&self, name: &str) -> Option<Arc<crate::agents::OfferedTool>> {
-        let tenant = &self.work.scope.tenant_id;
-        let names = self
-            .agent
-            .match_tools(&[name.to_string(), format!("*:{name}")], tenant)
-            .await;
-        let found = names.iter().find(|n| *n == name).or(names.first())?.clone();
-        let profile = &self.agent.config.profiles[&self.work.profile];
-        self.agent
-            .offered(tenant, profile, &[found], self.config.as_deref())
-            .await
-            .into_iter()
-            .next()
-    }
-    async fn execute_load_skill(&self, step: &str, call: &ToolCall) -> ToolOutcome {
+    async fn execute_load_skill(&self, call: &ToolCall) -> ToolOutcome {
         let name = match call.arguments.get("name").and_then(Value::as_str) {
             Some(n) if !n.is_empty() => n,
             _ => {
@@ -746,30 +664,7 @@ impl Journal {
             String::new()
         };
 
-        let flow_appendix = match &skill.flow {
-            Some(flow) => {
-                let query = call.arguments.get("query").and_then(Value::as_str);
-                let has_tools = !matched_names.is_empty();
-                match self
-                    .run_skill_flow(step, skill, flow, query, has_tools)
-                    .await
-                {
-                    Ok(appendix) => appendix,
-                    Err(e) => return ToolOutcome::error(e),
-                }
-            }
-            None => String::new(),
-        };
-
-        let content = format!("{}{footer}{files_appendix}{flow_appendix}", skill.body);
-        // A flow can bring back several tools' results at once; the journal holds a bounded step.
-        if content.len() > agent_ti_core::MAX_TOOL_RESULT_BYTES {
-            return ToolOutcome::error(format!(
-                "Skill {name}'s flow found more than {} KiB. Use the skill's tools directly, with narrower queries.",
-                agent_ti_core::MAX_TOOL_RESULT_BYTES / 1024
-            ));
-        }
-        ToolOutcome::ok(content)
+        ToolOutcome::ok(format!("{}{footer}{files_appendix}", skill.body))
     }
 
     async fn execute_search_tools(&self, call: &ToolCall) -> ToolOutcome {
@@ -864,7 +759,6 @@ impl ToolPort for Journal {
             let id = format!("{}tool:{round}:{}", self.prefix, call.id);
             let call_id = call.id.clone();
             let call_name = call.name.clone();
-            let call_name_for_flow = call.name.clone();
             let turn_id = self.work.turn_id.clone();
             let finished = move |o: &ToolOutcome| {
                 Some(
@@ -992,7 +886,7 @@ impl ToolPort for Journal {
                     }
                     let tool_started = Instant::now();
                     let mut outcome = if tool.name == "load_skill" {
-                        self.execute_load_skill(&id, &call).await
+                        self.execute_load_skill(&call).await
                     } else if tool.name == "search_tools" {
                         self.execute_search_tools(&call).await
                     } else if crate::tasks::is_task_tool(&tool.name) && tool.handler.is_none() {
@@ -1037,88 +931,8 @@ impl ToolPort for Journal {
                 .record(&self.work, &id, value, finished(&outcome))
                 .await
                 .map_err(error)?;
-            if call_name_for_flow != "load_skill" {
-                self.move_flow(|trace| {
-                    crate::flow::advance_after_tool(trace, &call_name_for_flow, outcome.is_error)
-                })
-                .await;
-            }
             Ok(outcome)
         })
-    }
-}
-
-/// A flow's tool calls, each its own journaled step: after a crash, a call that finished is reused,
-/// and an unsafe one that was cut off comes back as `interrupted` rather than running again.
-struct SkillFlowHost<'a> {
-    journal: &'a Journal,
-    step: &'a str,
-}
-
-impl crate::flow::FlowHost for SkillFlowHost<'_> {
-    fn call_tool(
-        &self,
-        step: String,
-        name: String,
-        args: Value,
-    ) -> BoxFuture<'_, crate::flow::ToolCallOutcome> {
-        Box::pin(async move {
-            let outcome = self.journaled(&step, &name, args).await;
-            crate::flow::ToolCallOutcome {
-                output: outcome.content,
-                is_error: outcome.is_error,
-            }
-        })
-    }
-    fn update(&self, trace: FlowRunTrace) -> BoxFuture<'_, ()> {
-        Box::pin(self.journal.save_flow(trace))
-    }
-}
-
-impl SkillFlowHost<'_> {
-    async fn journaled(&self, step: &str, name: &str, args: Value) -> ToolOutcome {
-        let journal = self.journal;
-        let id = format!("{}:flow:{step}", self.step);
-        let op = Operation {
-            id: id.clone(),
-            kind: "tool".into(),
-            input: json!({"name": name, "arguments": args}),
-            unsafe_effect: true,
-            event: None,
-        };
-        let outcome = match journal.agent.store.prepare(&journal.work, op).await {
-            Err(e) => return ToolOutcome::error(format!("{name}: {e:?}")),
-            Ok(Prepared::Recorded(result)) => {
-                return serde_json::from_value(result).unwrap_or_else(|_| {
-                    ToolOutcome::error(format!("{name}: the recorded result can't be read"))
-                });
-            }
-            Ok(Prepared::Interrupted) => ToolOutcome::error(
-                "interrupted: this call was cut off by a restart and was not repeated. It may or may not have taken effect.",
-            ),
-            Ok(Prepared::Run) => match journal.flow_tool(name).await {
-                Some(tool) => journal.call_entry(&tool, args).await,
-                None => ToolOutcome::error(format!("Tool {name} not found")),
-            },
-        };
-        let outcome = if outcome.content.len() > agent_ti_core::MAX_TOOL_RESULT_BYTES {
-            ToolOutcome::error(format!(
-                "{name} returned more than {} KiB.",
-                agent_ti_core::MAX_TOOL_RESULT_BYTES / 1024
-            ))
-        } else {
-            outcome
-        };
-        let value = serde_json::to_value(&outcome).unwrap_or(Value::Null);
-        if let Err(e) = journal
-            .agent
-            .store
-            .record(&journal.work, &id, value, None)
-            .await
-        {
-            return ToolOutcome::error(format!("{name}: {e:?}"));
-        }
-        outcome
     }
 }
 

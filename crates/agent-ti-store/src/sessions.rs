@@ -112,24 +112,6 @@ async fn owned(
     .ok_or(StoreError::NotFound)
 }
 /// Writes an event and adds it to `out`, which is published once the transaction commits.
-async fn write_flow(
-    tx: &mut Transaction<'_, Any>,
-    out: &mut Committed,
-    s: &UserScope,
-    id: &str,
-    trace: Value,
-) -> StoreResult<()> {
-    sqlx::query("UPDATE sessions SET flow=$1 WHERE tenant_id=$2 AND agent_id=$3 AND session_id=$4")
-        .bind(encode(&trace)?)
-        .bind(&s.tenant_id)
-        .bind(&s.agent_id)
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
-    event(tx, out, s, id, json!({"type":"flow.updated","trace":trace})).await?;
-    Ok(())
-}
 async fn event(
     tx: &mut Transaction<'_, Any>,
     out: &mut Committed,
@@ -1012,77 +994,6 @@ impl AgentStore {
         owned(&mut tx, s, session_id).await?;
         event(&mut tx, &mut out, s, session_id, payload).await?;
         self.commit(tx, out).await?;
-        Ok(())
-    }
-    /// The trace of the skill flow a session last ran.
-    pub async fn flow(&self, s: &UserScope, session_id: &str) -> StoreResult<Option<Value>> {
-        let mut conn = self.read().await?;
-        owned(&mut conn, s, session_id).await?;
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT flow FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3",
-        )
-        .bind(&s.tenant_id)
-        .bind(&s.agent_id)
-        .bind(session_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db)?;
-        row.map(|text| decode(&text)).transpose()
-    }
-    /// Replaces a session's flow trace and commits its `flow.updated`.
-    pub async fn set_flow(&self, s: &UserScope, session_id: &str, trace: Value) -> StoreResult<()> {
-        let encoded = encode(&trace)?;
-        let _guard = self.write_guard(2 * encoded.len() + 4096)?;
-        let mut conn = self.begin().await?;
-        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
-        let mut out = Committed::new();
-        owned(&mut tx, s, session_id).await?;
-        write_flow(&mut tx, &mut out, s, session_id, trace).await?;
-        self.commit(tx, out).await?;
-        Ok(())
-    }
-    /// Changes a session's flow trace if it is still running. Parallel tool calls each do this, so
-    /// reading and writing it are one transaction.
-    pub async fn advance_flow(
-        &self,
-        s: &UserScope,
-        session_id: &str,
-        change: impl FnOnce(Value) -> Option<Value> + Send,
-    ) -> StoreResult<()> {
-        let mut conn = self.begin().await?;
-        let running: Option<String> = sqlx::query_scalar(
-            "SELECT flow FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND json_extract(flow,'$.status')='running'",
-        )
-        .bind(&s.tenant_id)
-        .bind(&s.agent_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db)?;
-        // Most tool calls have no flow to move, and they don't need the write lock to find out.
-        if running.is_none() {
-            return Ok(());
-        }
-        let _guard = self.write_guard(running.as_ref().map_or(0, |t| 2 * t.len()) + 4096)?;
-        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
-        let mut out = Committed::new();
-        owned(&mut tx, s, session_id).await?;
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT flow FROM sessions WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND json_extract(flow,'$.status')='running'",
-        )
-        .bind(&s.tenant_id)
-        .bind(&s.agent_id)
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
-        let Some(current) = current else {
-            return Ok(());
-        };
-        if let Some(trace) = change(decode(&current)?) {
-            write_flow(&mut tx, &mut out, s, session_id, trace).await?;
-            self.commit(tx, out).await?;
-        }
         Ok(())
     }
     /// At startup: commands a crash cut off run again, each counting one restart without progress.

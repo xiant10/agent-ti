@@ -896,9 +896,6 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                         "description": s.description,
                         "tools": s.tools,
                     });
-                    if let Some(ref flow) = s.flow {
-                        val["flow"] = flow.clone();
-                    }
                     if let Some(ref source) = s.source {
                         val["source"] = json!({
                             "kind": source.kind,
@@ -935,9 +932,6 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 "body": skill.body,
                 "files": files,
             });
-            if let Some(ref flow) = skill.flow {
-                skill_val["flow"] = flow.clone();
-            }
             if let Some(ref source) = skill.source {
                 skill_val["source"] = json!({
                     "kind": source.kind,
@@ -952,53 +946,6 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 }),
                 None,
             );
-        }
-        // Saves nothing: a tenant admin publishes at t10-agent-control, and this says first what the
-        // runtime will refuse. A built-in skill's name checks an override; any other a custom skill.
-        "skills.checkFlow" => {
-            let Some(name) = r
-                .params
-                .get("skill")
-                .and_then(Value::as_str)
-                .filter(|n| !n.is_empty())
-            else {
-                return fail(StatusCode::BAD_REQUEST, "skill must be a non-empty string");
-            };
-            let Some(flow) = r.params.get("flow").filter(|f| f.is_object()) else {
-                return fail(StatusCode::BAD_REQUEST, "flow must be an object");
-            };
-            let tools = r
-                .params
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .filter_map(|t| t.as_str().map(str::to_string))
-                        .collect::<Vec<_>>()
-                });
-            let checked = match agent.config.skills.iter().find(|skill| skill.name == name) {
-                Some(builtin) => agent_ti_config::override_flow(builtin, flow),
-                None => {
-                    let content = agent_ti_config::TenantSkillContent {
-                        description: Some(name.to_string()),
-                        tools,
-                        flow: Some(flow.clone()),
-                        ..Default::default()
-                    };
-                    agent_ti_config::custom_skill(name, &content, None)
-                        .map(|skill| skill.flow.unwrap_or_default())
-                }
-            };
-            return match checked.and_then(|flow| agent_ti_config::flow::validate_skill_flow(&flow))
-            {
-                Ok((tools, flow)) => ok(
-                    r.id,
-                    json!({"skill": name, "flow": flow, "tools": tools}),
-                    None,
-                ),
-                Err(e) => fail(StatusCode::BAD_REQUEST, &e),
-            };
         }
         "variables.catalog" => {
             let tenant = match &agent.tenant_config {
@@ -1192,7 +1139,6 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
         "session.get" => match agent.store.state(&s, &session_id).await {
             Ok(state) => match agent.store.tasks(&s, &session_id).await {
                 Ok(tasks) => {
-                    let flow = agent.store.flow(&s, &session_id).await.unwrap_or_default();
                     let spent = agent.store.usage(&s, &session_id).await.unwrap_or_default();
                     agent.store.children(&s, &session_id).await.map(|children| {
                         let profile = state.session.profile.clone();
@@ -1218,9 +1164,6 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                             "models": {model: usage_value(spent.own)},
                             "tools": {"subagents": usage_value(spent.foreground)},
                         });
-                        if let Some(flow) = flow {
-                            value["flow"] = flow;
-                        }
                         value
                     })
                 }
@@ -1803,9 +1746,6 @@ async fn open_event_stream(
                 }
                 if busy && let Some(progress) = &progress {
                     payload["progress"] = progress.clone();
-                }
-                if let Ok(Some(flow)) = agent.store.flow(&s, &id).await {
-                    payload["flow"] = flow;
                 }
                 yield frame(position.render(&id), payload);
             }

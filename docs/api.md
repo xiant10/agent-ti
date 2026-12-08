@@ -47,7 +47,7 @@ Headers, tokens and SSE resume are as agent-pi's. Session IDs are `<agent>.<inst
 
 ## Methods
 
-Every agent-pi method: `agents.list`, `session.create`, `list`, `get`, `messages`, `tool`, `update`, `prompt`, `steer`, `interrupt`, `cancel`, `retry`, `close`, and `skills.list`, `get`, `checkFlow`, `tools`. Two more, for the `greeting` capability:
+Every agent-pi method: `agents.list`, `session.create`, `list`, `get`, `messages`, `tool`, `update`, `prompt`, `steer`, `interrupt`, `cancel`, `retry`, `close`, and `skills.list`, `get`, `tools`. Two more, for the `greeting` capability:
 
 | Method | Params | Result |
 | --- | --- | --- |
