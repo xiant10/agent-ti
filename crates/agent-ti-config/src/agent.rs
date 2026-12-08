@@ -222,6 +222,9 @@ pub struct Section {
     pub tag: bool,
     /// Where a tenant's instructions go. It has no text of its own.
     pub slot: bool,
+    /// `namedFile`'s text, used in place of `content` when the run's tenant configuration names
+    /// the agent (a teammate's identity), with `{{agent.name}}` and `{{agent.description}}`.
+    pub named: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct PluginRef {
@@ -781,7 +784,7 @@ pub fn load_agent(
         .enumerate()
     {
         let at = format!("instructions[{index}]");
-        let entry = r.object(value, &at, &["name", "file", "tag", "slot"])?;
+        let entry = r.object(value, &at, &["name", "file", "namedFile", "tag", "slot"])?;
         let name = r.string(entry.get("name"), &format!("{at}.name"))?;
         if !section_name(&name) {
             return r.fail(
@@ -790,7 +793,7 @@ pub fn load_agent(
             );
         }
         if r.boolean(entry.get("slot"), &format!("{at}.slot"), false)? {
-            if entry.contains_key("file") {
+            if entry.contains_key("file") || entry.contains_key("namedFile") {
                 return r.fail(
                     &format!("{at}.file"),
                     "a slot has no file: the tenant's text goes there",
@@ -807,15 +810,24 @@ pub fn load_agent(
                 content: String::new(),
                 tag: false,
                 slot: true,
+                named: None,
             });
             continue;
         }
         let file = r.string(entry.get("file"), &format!("{at}.file"))?;
+        let named = match entry.get("namedFile") {
+            None => None,
+            Some(v) => {
+                let named_file = r.string(Some(v), &format!("{at}.namedFile"))?;
+                Some(text(&named_file, &format!("{at}.namedFile"))?)
+            }
+        };
         instructions.push(Section {
             name,
             content: text(&file, &format!("{at}.file"))?,
             tag: r.boolean(entry.get("tag"), &format!("{at}.tag"), true)?,
             slot: false,
+            named,
         });
     }
 

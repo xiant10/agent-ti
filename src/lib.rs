@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod plugins;
 pub mod progress;
 pub mod server;
+pub mod simulate;
 pub mod speech;
 pub mod tasks;
 pub mod tenant_config;

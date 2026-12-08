@@ -1,0 +1,24 @@
+{
+  "about": "How a tenant's tool list decides whether a tool is offered (harness) and callable (ai-gateway-tools). Each case: the configuration's tools, the kept tools (the agent's keepTools, plus teammateKeepTools for a teammate), a tool by its owner, and whether it's allowed. owner null is the harness's own tool, which a list never reaches; the gateway never sees one and skips those cases. Copies: agent-ti/tests/testdata/tool-lists.json, ai-gateway/internal/toolroute/testdata/tool-lists.json. See t10-agent-control/docs/tenant-agents.md and openspec change improve-agent-setup.",
+  "cases": [
+    { "name": "no list allows everything", "tools": null, "keep": [], "owner": "collab", "tool": "work_delete", "allowed": true },
+    { "name": "deny: off by name", "tools": { "off": ["collab:work_delete"] }, "keep": [], "owner": "collab", "tool": "work_delete", "allowed": false },
+    { "name": "deny: other tools stay", "tools": { "off": ["collab:work_delete"] }, "keep": [], "owner": "collab", "tool": "work_get", "allowed": true },
+    { "name": "deny: off by owner", "tools": { "off": ["collab:*"] }, "keep": [], "owner": "collab", "tool": "work_get", "allowed": false },
+    { "name": "deny: on wins over off", "tools": { "off": ["collab:*"], "on": ["collab:work_get"] }, "keep": [], "owner": "collab", "tool": "work_get", "allowed": true },
+    { "name": "deny: kept wins over off", "tools": { "off": ["collab:*"] }, "keep": ["collab:work_accept"], "owner": "collab", "tool": "work_accept", "allowed": true },
+    { "name": "deny: explicit mode is the same", "tools": { "mode": "deny", "off": ["knowledge:*"] }, "keep": [], "owner": "knowledge", "tool": "knowledge_search", "allowed": false },
+    { "name": "deny: a glob inside a name", "tools": { "off": ["crm:lead_*"] }, "keep": [], "owner": "crm", "tool": "lead_update", "allowed": false },
+    { "name": "allow: on by name", "tools": { "mode": "allow", "on": ["collab:work_search"] }, "keep": [], "owner": "collab", "tool": "work_search", "allowed": true },
+    { "name": "allow: anything else is off", "tools": { "mode": "allow", "on": ["collab:work_search"] }, "keep": [], "owner": "collab", "tool": "work_delete", "allowed": false },
+    { "name": "allow: another owner is off", "tools": { "mode": "allow", "on": ["collab:work_search"] }, "keep": [], "owner": "knowledge", "tool": "knowledge_search", "allowed": false },
+    { "name": "allow: on by owner", "tools": { "mode": "allow", "on": ["crm:*"] }, "keep": [], "owner": "crm", "tool": "lead_update", "allowed": true },
+    { "name": "allow: a glob inside a name", "tools": { "mode": "allow", "on": ["crm:lead_*"] }, "keep": [], "owner": "crm", "tool": "deal_update", "allowed": false },
+    { "name": "allow: empty on keeps only kept tools", "tools": { "mode": "allow", "on": [] }, "keep": ["collab:work_accept"], "owner": "collab", "tool": "work_accept", "allowed": true },
+    { "name": "allow: empty on allows nothing else", "tools": { "mode": "allow", "on": [] }, "keep": ["collab:work_accept"], "owner": "collab", "tool": "work_get", "allowed": false },
+    { "name": "unknown mode fails closed", "tools": { "mode": "only", "on": ["collab:work_get"] }, "keep": [], "owner": "collab", "tool": "work_get", "allowed": false },
+    { "name": "unknown mode fails closed for kept tools too", "tools": { "mode": "only" }, "keep": ["collab:work_accept"], "owner": "collab", "tool": "work_accept", "allowed": false },
+    { "name": "harness tools: deny", "tools": { "off": ["collab:*"] }, "keep": [], "owner": null, "tool": "load_skill", "allowed": true },
+    { "name": "harness tools: allow", "tools": { "mode": "allow", "on": [] }, "keep": [], "owner": null, "tool": "search_tools", "allowed": true }
+  ]
+}

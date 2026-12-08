@@ -146,7 +146,14 @@ impl GrantBroker {
 
         let grant = match grant {
             Some(g) => g,
-            None => self.open(principal, parent, traceparent).await?,
+            None => {
+                // A simulated session's grant is simulated (openspec change improve-agent-setup).
+                let simulate = match store.state(scope, session_id).await {
+                    Ok(state) => crate::simulate::is_simulated(&state.session.metadata),
+                    Err(_) => false,
+                };
+                self.open(principal, parent, simulate, traceparent).await?
+            }
         };
 
         self.by_conversation
@@ -224,6 +231,7 @@ impl GrantBroker {
         &self,
         principal: &Principal,
         parent: Option<&str>,
+        simulate: bool,
         traceparent: Option<&str>,
     ) -> Result<StoredGrant, GrantError> {
         let (actions, audiences) = self.narrowed(principal);
@@ -234,6 +242,11 @@ impl GrantBroker {
         });
         if let Some(p) = parent {
             body["parent"] = json!(p);
+        }
+        // A child of a simulated grant is simulated already. Anywhere else a simulated session
+        // asks, and auth-server refusing it fails the session rather than running it for real.
+        if simulate && principal.claims.get("sim").and_then(Value::as_bool) != Some(true) {
+            body["simulate"] = json!(true);
         }
 
         let resp = self

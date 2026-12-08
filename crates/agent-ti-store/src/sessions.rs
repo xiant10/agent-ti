@@ -345,6 +345,28 @@ impl AgentStore {
             busy: row.get::<i64, _>("busy") != 0,
         })
     }
+    /// A session of the tenant whoever owns it, for the one case a person reads another's: the
+    /// observer a teammate's simulated test session names. Callers check that before using it.
+    /// Answers the session and its owner.
+    pub async fn session_in_tenant(
+        &self,
+        tenant: &str,
+        agent: &str,
+        id: &str,
+    ) -> StoreResult<(Session, String)> {
+        let mut conn = self.read().await?;
+        let row = sqlx::query(&format!(
+            "{SESSION} WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3"
+        ))
+        .bind(tenant)
+        .bind(agent)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)?
+        .ok_or(StoreError::NotFound)?;
+        Ok((session(&row)?, row.get("owner_user_id")))
+    }
     pub async fn list(&self, s: &UserScope, after: &str, limit: u32) -> StoreResult<Vec<Session>> {
         let rows = sqlx::query(&format!("{SESSION} WHERE tenant_id=$1 AND agent_id=$2 AND owner_user_id=$3 AND status='open' AND parent IS NULL AND session_id>$4 ORDER BY session_id LIMIT $5"))
             .bind(&s.tenant_id).bind(&s.agent_id).bind(&s.user_id).bind(after).bind(i64::from(limit.clamp(1, 100))).fetch_all(&self.readers).await.map_err(db)?;

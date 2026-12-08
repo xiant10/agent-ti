@@ -522,3 +522,71 @@ fn model_calls_carry_only_tokens_for_the_model_gateway() {
     assert!(!for_model_gateway(&token(json!(["ai-gateway-tools"]))));
     assert!(!for_model_gateway("not a token"));
 }
+
+/// A simulated session asks auth-server for a simulated grant, unless its token's grant is
+/// simulated already, whose children are simulated anyway (openspec change improve-agent-setup).
+#[tokio::test]
+async fn simulated_sessions_ask_for_simulated_grants() {
+    let (url, state) = setup_auth_server().await;
+    let config = GrantsConfig {
+        url,
+        client_id: "agent-ti".into(),
+        client_secret: "secret".into(),
+        actions: vec!["agent:use".into()],
+        audiences: vec!["agent-ti".into()],
+    };
+    let broker =
+        GrantBroker::new(config, reqwest::Client::new()).with_retry_delay(Duration::from_millis(1));
+    let dir = tempfile::tempdir().unwrap();
+    let store = agent_ti_store::testing::open(
+        &dir.path().join("test.sqlite"),
+        "assistant",
+        test_store_limits(),
+    )
+    .await
+    .unwrap();
+    let scope = UserScope {
+        tenant_id: "ten_acme".into(),
+        agent_id: "assistant".into(),
+        user_id: "ada".into(),
+    };
+    for (id, metadata) in [
+        ("sess_plain", json!({})),
+        ("sess_test", json!({"configDraft": true, "simulate": true})),
+        ("sess_fired", json!({"simulate": true})),
+    ] {
+        store
+            .create(CreateSession {
+                scope: scope.clone(),
+                session_id: id.into(),
+                request_key: id.into(),
+                profile: "chat".into(),
+                config_version: "test".into(),
+                origin: json!({"trigger": "user"}),
+                metadata,
+                child: None,
+            })
+            .await
+            .unwrap();
+    }
+    broker
+        .attach(&store, &scope, "sess_plain", &user_principal("t1"), None)
+        .await
+        .unwrap();
+    broker
+        .attach(&store, &scope, "sess_test", &user_principal("t2"), None)
+        .await
+        .unwrap();
+    let mut fired = delegated_principal("grt_parent", vec!["agent:use"], vec!["agent-ti"]);
+    fired.claims["sim"] = json!(true);
+    broker
+        .attach(&store, &scope, "sess_fired", &fired, None)
+        .await
+        .unwrap();
+    let created = state.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 3);
+    assert!(created[0].get("simulate").is_none());
+    assert_eq!(created[1]["simulate"], json!(true));
+    assert_eq!(created[2]["parent"], json!("grt_parent"));
+    assert!(created[2].get("simulate").is_none());
+}

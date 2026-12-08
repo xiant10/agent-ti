@@ -529,7 +529,14 @@ async fn turn_lookup(
     };
     let config = async {
         match &agent.tenant_config {
-            Some(tc) if config_draft => Some(tc.draft(&s.tenant_id, &s.user_id).await),
+            Some(tc) if config_draft => Some(
+                tc.draft(
+                    &s.tenant_id,
+                    crate::simulate::draft_author(metadata, &s.user_id),
+                    &s.user_id,
+                )
+                .await,
+            ),
             Some(tc) => Some(tc.for_principal(&s.tenant_id, &s.user_id).await),
             None => None,
         }
@@ -982,6 +989,12 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
         .or_else(|| r.params["sessionId"].as_str())
         .unwrap_or("")
         .to_owned();
+    // The observer of a teammate's simulated test session reads it, and does nothing else.
+    let s = if matches!(r.method.as_str(), "session.get" | "session.messages") {
+        observed_scope(&agent, s, &session_id).await
+    } else {
+        s
+    };
     if !["session.create", "session.list"].contains(&r.method.as_str()) {
         if session_id.is_empty() || session_id.len() > 256 {
             return fail(StatusCode::BAD_REQUEST, "session ID required");
@@ -1026,10 +1039,17 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             // The tenant's model is recorded with the session, as its profile is, so a later
             // version doesn't move an existing conversation to another model.
             let mut origin = p.origin();
+            // A draft runs simulated, as does a run on a simulated grant, and the people a
+            // teammate's test session names stay only on such a session.
+            let metadata = crate::simulate::new_session_metadata(
+                r.params.get("metadata"),
+                &s.user_id,
+                p.claims.get("sim").and_then(Value::as_bool) == Some(true),
+            );
             if let Some(ref tc) = agent.tenant_config {
-                let draft = r.params["metadata"]["configDraft"].as_bool() == Some(true);
+                let draft = metadata["configDraft"].as_bool() == Some(true);
                 let config = if draft {
-                    tc.draft(&s.tenant_id, &s.user_id).await
+                    tc.draft(&s.tenant_id, crate::simulate::draft_author(&metadata, &s.user_id), &s.user_id).await
                 } else {
                     tc.for_principal(&s.tenant_id, &s.user_id).await
                 };
@@ -1044,7 +1064,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 profile,
                 config_version: agent.version.clone(),
                 origin,
-                metadata: r.params.get("metadata").cloned().unwrap_or(json!({})),
+                metadata,
                 child: None,
             };
             // Continuing a session from the archive: its owner's own token reads it, so no
@@ -1268,6 +1288,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             let metadata = match named_changes(&r.params, &current) {
                 Ok(Some(merged)) => Some(merged),
                 Ok(None) => r.params.get("metadata").cloned(),
+                Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+            };
+            let metadata = match metadata.map(|m| crate::simulate::keep_fixed(&current, m)).transpose() {
+                Ok(m) => m,
                 Err(message) => return fail(StatusCode::BAD_REQUEST, message),
             };
             agent.store.update(&s, &session_id, r.params["name"].as_str().map(str::to_owned), metadata, false).await.map(|x| session_value(&agent, x))
@@ -1643,6 +1667,33 @@ fn run_result(streamed: &Streamed, status: &str, text: &str) -> Value {
     }
     json!({"jsonrpc": "2.0", "id": streamed.rpc_id, "result": result})
 }
+/// The caller's own scope, or, when the session isn't theirs but they're the observer a teammate's
+/// simulated test session names, its owner's scope for this read.
+async fn observed_scope(agent: &Agent, s: UserScope, session_id: &str) -> UserScope {
+    if session_id.is_empty() || session_id.len() > 256 {
+        return s;
+    }
+    if !matches!(
+        agent.store.state(&s, session_id).await,
+        Err(StoreError::NotFound)
+    ) {
+        return s;
+    }
+    let Ok((session, owner)) = agent
+        .store
+        .session_in_tenant(&s.tenant_id, &s.agent_id, session_id)
+        .await
+    else {
+        return s;
+    };
+    match crate::simulate::observer(&session.metadata, &owner) {
+        Some(observer) if observer == s.user_id => UserScope {
+            user_id: owner.clone(),
+            ..s
+        },
+        _ => s,
+    }
+}
 async fn open_event_stream(
     host: Arc<Host>,
     agent: Arc<Agent>,
@@ -1661,6 +1712,7 @@ async fn open_event_stream(
     if let Some(response) = misdirected(&agent, &id) {
         return response;
     }
+    let s = observed_scope(&agent, s, &id).await;
     let state = match agent.store.state(&s, &id).await {
         Ok(v) if v.session.status == "open" => v,
         Ok(_) => return storage(StoreError::NotFound),

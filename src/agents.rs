@@ -1351,7 +1351,14 @@ impl Agent {
                 }
                 placed = true;
             } else {
-                sections.push((s.name.clone(), s.content.clone(), s.tag));
+                let identity = tenant.and_then(|t| t.identity.as_ref());
+                let content = match (&s.named, identity) {
+                    (Some(named), Some(identity)) => {
+                        crate::tenant_config::render_identity(named, identity)
+                    }
+                    _ => s.content.clone(),
+                };
+                sections.push((s.name.clone(), content, s.tag));
             }
         }
         if let (false, Some(text)) = (placed, &tenant_text) {
