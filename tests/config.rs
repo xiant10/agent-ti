@@ -664,3 +664,59 @@ fn storage_is_sqlite_by_default_or_a_shared_postgres_with_named_replicas() {
         "backup",
     );
 }
+
+#[test]
+fn memory_names_a_grant_server_and_is_off_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |servers: &str, memory: &str| {
+        MINIMAL.replace(
+            "\"agent\": \"ti\",",
+            &format!("\"agent\": \"ti\", \"grants\": {{\"url\": \"http://auth-server:18000\", \"clientId\": \"agent-ti\", \"clientSecret\": \"s\", \"actions\": [\"agent:use\"], \"audiences\": [\"agent-ti\"]}}, \"mcpServers\": [{servers}], \"memory\": {memory},"),
+        )
+    };
+    let load = |text: String| {
+        write(dir.path(), &[("ti/agent.json", &text), ("ti/base.md", "x")]);
+        load_agent(
+            &FileSource::snapshot(&dir.path().join("ti/agent.json")).unwrap(),
+            &env(&[]),
+        )
+    };
+    let modules = |url: &str| {
+        format!(
+            "{{\"name\": \"modules\", \"transport\": \"http\", \"auth\": \"grant\", \"url\": \"{url}\"}}"
+        )
+    };
+    // On a grant server: read from it, within the timeout.
+    let on = load(with(
+        &modules("http://ai-gateway-tools:18095/mcp/modules"),
+        r#"{"server": "modules", "timeoutMs": 300}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        on.memory,
+        Some(MemoryConfig {
+            server: "modules".into(),
+            timeout_ms: 300
+        })
+    );
+    // Its server turned off by an empty url, as with no tool gateway: no memory, and the agent loads.
+    let off = load(with(&modules(""), r#"{"server": "modules"}"#)).unwrap();
+    assert_eq!(off.memory, None);
+    // A name no server has, or a server without grants, stops startup.
+    let error = load(with(&modules("http://x/mcp"), r#"{"server": "modulez"}"#))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("memory.server"), "{error}");
+    let plain = "{\"name\": \"modules\", \"transport\": \"http\", \"url\": \"http://x/mcp\"}";
+    let error = load(with(plain, r#"{"server": "modules"}"#))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("grant"), "{error}");
+    let error = load(with(
+        &modules("http://x/mcp"),
+        r#"{"server": "modules", "timeoutMs": 10}"#,
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("timeoutMs"), "{error}");
+}

@@ -963,6 +963,8 @@ pub fn load_agent(
 
     let mut mcp_servers = Vec::new();
     let mut results_visible = Vec::new();
+    // Servers an empty url turned off, which a setting may still name.
+    let mut servers_off: Vec<String> = Vec::new();
     for (index, value) in top
         .get("mcpServers")
         .and_then(Value::as_array)
@@ -974,6 +976,9 @@ pub fn load_agent(
         let s = r.object(value, &at, MCP)?;
         // An empty url turns a server off, so one config file serves both modes from the environment.
         if s.get("url").is_some_and(|u| u == "") {
+            if let Some(name) = s.get("name").and_then(Value::as_str) {
+                servers_off.push(name.to_owned());
+            }
             continue;
         }
         let name = r.string(s.get("name"), &format!("{at}.name"))?;
@@ -1240,6 +1245,8 @@ pub fn load_agent(
     let memory_section =
         r.optional_object(top.get("memory"), "memory", &["server", "timeoutMs"])?;
     let memory = match r.optional_string(memory_section.get("server"), "memory.server")? {
+        // Its server is turned off here, as in a deployment with no tool gateway: no memory.
+        Some(server) if servers_off.contains(&server) => None,
         Some(server) if !server.is_empty() => {
             match mcp_servers
                 .iter()

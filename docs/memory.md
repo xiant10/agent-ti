@@ -12,7 +12,7 @@ Built by the workspace's OpenSpec change `add-memory` (December 2026). The memor
 
 ## The block
 
-An agent whose `agent.json` has `memory` (`{"server": "modules", "timeoutMs": 400}`) reads, before each turn's first model request, the tool `memory_context` on that grant MCP server, through `ai-gateway-tools` like any tool call: the turn's grant token, `X-Session-ID`, `X-Turn-ID` and `traceparent`. It passes:
+An agent whose `agent.json` has `memory` (`{"server": "modules", "timeoutMs": 400}`) reads, before each turn's first model request, the tool `memory_context` on that grant MCP server, through `ai-gateway-tools` like any tool call (where an empty url turns that server off, as in a deployment with no tool gateway, there is no memory and the agent loads as before): the turn's grant token, `X-Session-ID`, `X-Turn-ID` and `traceparent`. It passes:
 
 - `about`: the session's `metadata.about`, at most five `<module>:<type>:<id>` references. t10-automations sets it on an event firing's session, and Workbench on a conversation started from a task or work group. A reference brings in a team's memory only when the record belongs to that team and the user is on it; it never widens what the run may read.
 - `since`: the revision of the block the session last got, so an unchanged block answers `{revision, unchanged: true}`.
