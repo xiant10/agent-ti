@@ -69,7 +69,7 @@ async function gatewayList(tok) {
 }
 
 const tag = Date.now().toString(36).toUpperCase(), marker = 'ACME-' + tag;
-const off = 'work_list';
+const off = 'work_history';
 const path = '/v1/admin/agents/ti/config';
 const acmeAdmin = await token('sample-acme-admin', 'ten_sample-acme');
 const acme = await token('sample-member', 'ten_sample-acme'), globex = await token('sample-multi', 'ten_sample-globex');
