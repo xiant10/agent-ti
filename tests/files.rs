@@ -22,7 +22,13 @@ struct Fakes {
 }
 
 async fn chat(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
+    let slow = body["messages"]
+        .as_array()
+        .is_some_and(|m| m.last().unwrap()["content"] == "slow");
     f.model_requests.lock().unwrap().push(body);
+    if slow {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
     let body = format!(
         "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
         json!({"choices": [{"delta": {"content": "好的。"}}]}),
@@ -194,14 +200,18 @@ impl Ti {
 }
 
 async fn start(workspace: bool, api: &str) -> (Fakes, Ti) {
-    let (fakes, url) = start_fakes().await;
     let dir = tempfile::tempdir().unwrap().keep();
+    start_in(&dir, workspace, api).await
+}
+
+async fn start_in(dir: &std::path::Path, workspace: bool, api: &str) -> (Fakes, Ti) {
+    let (fakes, url) = start_fakes().await;
     let workspace_url = if workspace {
         format!("{url}/mcp")
     } else {
         String::new()
     };
-    let base = boot(&url, &dir, &workspace_url, api).await;
+    let base = boot(&url, dir, &workspace_url, api).await;
     (fakes, Ti { base, issuer: url })
 }
 
@@ -384,5 +394,50 @@ async fn without_a_workspace_there_are_no_files() {
             .as_str()
             .unwrap()
             .contains("can't take files")
+    );
+}
+
+/// One message whose stored data is bad fails alone: its conversation says so, and the next
+/// message, there or anywhere, is answered. It used to stop the agent for everyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cant_be_stored_fails_alone() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let (_, ti) = start_in(&dir, true, "chat-completions").await;
+    let (session, _) = ti.session().await;
+    assert_eq!(ti.prompt(&session, "p1", json!("slow")).await.0, 200);
+    // Waits behind the slow one, while its stored files are damaged.
+    let input = json!([{"type": "text", "text": "read it"}, file("a.txt", "text/plain", 1)]);
+    assert_eq!(ti.prompt(&session, "p2", input).await.0, 200);
+    let store = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+        .unwrap();
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", store.display()))
+        .await
+        .unwrap();
+    let damaged = sqlx::query(
+        "UPDATE commands SET files='[broken' WHERE request_key='p2' AND status='queued'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(damaged.rows_affected(), 1);
+    db.close().await;
+    assert_eq!(
+        ti.prompt(&session, "p3", json!("still there?")).await.0,
+        200
+    );
+    let messages = ti.answered(&session, 2).await;
+    let asked: Vec<_> = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["slow", "still there?"]);
+    let ready = reqwest::get(format!("{}/readyz", ti.base)).await.unwrap();
+    assert!(
+        ready.status().is_success(),
+        "the agent stopped admitting work"
     );
 }

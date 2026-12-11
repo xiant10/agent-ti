@@ -69,6 +69,7 @@ fn reply_text(text: &str) -> ModelReply {
         message: Message::text("assistant", text),
         input_tokens: 10,
         output_tokens: 5,
+        truncated: false,
     }
 }
 
@@ -691,6 +692,7 @@ async fn model_and_tool_hooks_pipeline() {
             },
             input_tokens: 10,
             output_tokens: 5,
+            truncated: false,
         },
         reply_text("I guarantee it works."),
         reply_text("It should work."),

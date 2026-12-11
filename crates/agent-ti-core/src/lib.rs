@@ -9,6 +9,16 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
 /// Added to the instructions for the last round, when tools are off.
 pub const LAST_ROUND: &str = "This is the last step for this message, and tools are off. Reply now in text from what the tools returned, and say in one line what you couldn't finish.";
+/// Added when the model answered with nothing at all, for one more try.
+pub const EMPTY_REPLY: &str = "Your last reply was empty. Reply now in text, in the user's language: what you did, what came of it, and in one line what you couldn't finish.";
+/// What the person reads when the model has nothing to say twice, so a turn never ends in silence.
+pub const NOTHING_SAID: &str = "I stopped before finishing this and have no result to show. Ask me to continue, or to try it a different way.";
+/// What the model is told of a tool call its output limit cut off.
+pub fn cut_off(max_output_tokens: u32) -> String {
+    format!(
+        "Not run: your reply reached its limit of {max_output_tokens} tokens, so this call arrived incomplete. Don't send it again as it was. Split long content over several calls, each well under the limit, such as a file written a part at a time."
+    )
+}
 /// Added to the instructions while the first tool is offered. A model is told, not forced:
 /// the newest models refuse a forced `tool_choice`, and some refuse it in reasoning modes.
 pub fn first_tool_line(name: &str) -> String {
@@ -234,6 +244,10 @@ pub struct ModelReply {
     pub message: Message,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The model stopped at `max_output_tokens`, so the end of the reply is missing: its last tool
+    /// call, if it has one, is incomplete even when what arrived parses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionError {
@@ -404,7 +418,9 @@ pub async fn execute_with_hooks(
     let mut input_tokens = 0;
     let mut output_tokens = 0;
     let mut tools = tools;
-    for round in 0..=spec.max_tool_rounds {
+    let mut round = 0;
+    let mut nudged = false;
+    loop {
         if round > 0
             && let Some(updated) = hooks.current_tools().await?
         {
@@ -436,6 +452,9 @@ pub async fn execute_with_hooks(
         if last && !tools.is_empty() {
             instructions.push(LAST_ROUND.into());
         }
+        if nudged {
+            instructions.push(EMPTY_REPLY.into());
+        }
         let reply = model
             .generate(ModelRequest {
                 model: spec.model.clone(),
@@ -457,13 +476,24 @@ pub async fn execute_with_hooks(
         let calls = reply.message.tool_calls.clone();
         let call_names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
         let said = reply.message.content.clone();
-        transcript.push(reply.message);
+        let truncated = reply.truncated;
+        let mut message = reply.message;
+        if calls.is_empty() && said.trim().is_empty() {
+            // Nothing to show the person: ask once more, on the same round, then say so.
+            if !nudged {
+                nudged = true;
+                continue;
+            }
+            message = Message::text("assistant", NOTHING_SAID);
+        }
+        transcript.push(message);
         if calls.is_empty() {
             if let Some(continuation) = hooks.on_final_answer(transcript.last().unwrap()).await? {
                 if last {
                     return Err(ExecutionError::ToolRoundLimit);
                 }
                 transcript.push(Message::text("user", continuation));
+                round += 1;
                 continue;
             }
             return Ok(TurnResult {
@@ -484,9 +514,16 @@ pub async fn execute_with_hooks(
         }
         // Results keep the calls' order whatever order they finish in. The dispatcher answers an
         // unknown name or invalid arguments with an error result, as for any failed call.
+        let incomplete = truncated
+            .then(|| calls.last().map(|c| c.id.clone()))
+            .flatten();
+        let incomplete = &incomplete;
         let results: Vec<_> = stream::iter(calls)
             .map(|call| async move {
                 let id = call.id.clone();
+                if incomplete.as_ref() == Some(&id) {
+                    return Ok((id, ToolOutcome::error(cut_off(spec.max_output_tokens))));
+                }
                 let outcome = dispatcher.invoke(call).await?;
                 if outcome.content.len() > MAX_TOOL_RESULT_BYTES {
                     return Ok((
@@ -524,8 +561,9 @@ pub async fn execute_with_hooks(
         for msg in steered {
             transcript.push(msg);
         }
+        nudged = false;
+        round += 1;
     }
-    Err(ExecutionError::ToolRoundLimit)
 }
 
 #[cfg(test)]

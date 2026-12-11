@@ -179,11 +179,13 @@ async fn places_a_steer_after_the_current_tool_round() {
             },
             input_tokens: 10,
             output_tokens: 5,
+            truncated: false,
         },
         ModelReply {
             message: Message::text("assistant", "Using the EU account."),
             input_tokens: 20,
             output_tokens: 8,
+            truncated: false,
         },
     ]);
 

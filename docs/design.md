@@ -112,6 +112,10 @@ events ─► event mapper ─► plugin.map_event × n ─► SSE
 
 `before_prompt` runs **before admission**, as in agent-pi, so `reject` is a synchronous 422 and `reply` returns its answer without the prompt ever being queued.
 
+**Replies that don't come out whole.** A reply that stops at `maxOutputTokens` (`finish_reason: length`, `stop_reason: max_tokens`) loses its end, so its last tool call is never run, even when what arrived parses: half a command could do harm. The model gets an error naming the limit and asking it to split the content over several calls. A final answer with no text is asked for once more, on the same round; if that's empty too, a fixed line tells the person, and the turn keeps what its tools did. Before this, a slide script longer than the limit was cut off until the rounds ran out, and the turn ended in silence (2026-12-11).
+
+**A message that can't be stored fails alone.** When the database refuses a write's own data (a check, or a value it can't hold), the store answers `Invalid`, not `Unavailable`: the worker marks that command `failed` with a line its session shows, and goes on. Only a store that can't be reached stops the agent admitting work.
+
 **Answering without the model**, copied from agent-pi: a plugin's reply is stored as a user message and an assistant message with `source` naming the plugin and zero usage, so the next model request sees the exchange. Clients receive it the same way as a model answer (`text.delta`, `speech`, `message.end` with `source`). When the session is idle the pair is committed at once. When it's busy, it waits in the session's inbox and is placed at the next turn boundary, never inside a tool round.
 
 ## R6: authentication

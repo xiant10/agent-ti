@@ -172,6 +172,9 @@ pub(crate) fn error(e: StoreError) -> ExecutionError {
         _ => ExecutionError::Unavailable,
     }
 }
+/// Why a run failed whose own data the store refused.
+const UNSAVEABLE: &str =
+    "This message couldn't be saved, so it has no answer. Other messages aren't affected.";
 fn first_sentence(text: &str) -> String {
     let limit = text.char_indices().nth(200).map_or(text.len(), |(i, _)| i);
     let slice = &text[..limit];
@@ -1415,7 +1418,22 @@ async fn process(host: Arc<Host>, agent: Arc<Agent>, work: Work, token: Cancella
         host.scheduler.release(&agent.name, &work);
         return;
     }
-    match agent.store.finish(&work, completion).await {
+    let finished = match agent.store.finish(&work, completion.clone()).await {
+        // What the run made can't be stored: the run fails alone, keeping what it spent.
+        Err(StoreError::Invalid) => {
+            tracing::error!(agent = %agent.name, session_id = %work.session_id, "a run's messages couldn't be stored; it failed alone");
+            let failed = Completion {
+                status: "failed".into(),
+                messages: vec![],
+                error: Some(UNSAVEABLE.into()),
+                partial: None,
+                ..completion
+            };
+            agent.store.finish(&work, failed).await
+        }
+        done => done,
+    };
+    match finished {
         Ok(()) => {
             let answered_by = work.reply.as_ref().map_or("model", |r| r.source.as_str());
             let info = RunInfo {
@@ -1512,6 +1530,17 @@ pub async fn schedule(host: Arc<Host>) {
             Ok(None) => continue,
             Err(StoreError::QuotaExceeded) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            // This message's own data can't be stored: it fails alone, and the others run.
+            Err(StoreError::Invalid)
+                if agent
+                    .store
+                    .refuse(&candidate.command_id, UNSAVEABLE)
+                    .await
+                    .is_ok() =>
+            {
+                tracing::error!(agent = %agent.name, command_id = %candidate.command_id, "a message couldn't be stored; it failed alone");
                 continue;
             }
             Err(e) => {

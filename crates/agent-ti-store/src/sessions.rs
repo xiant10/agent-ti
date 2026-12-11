@@ -21,7 +21,17 @@ type Committed = Vec<(String, DurableEvent)>;
 mod tasks;
 pub use tasks::{Ended, SessionUsage, Settled, TaskMessage, TaskRow, UnattendedBudget};
 const PENDING: &str = "('queued','running','parked')";
-fn db(_: sqlx::Error) -> StoreError {
+fn db(e: sqlx::Error) -> StoreError {
+    // The database answered, and refused this data: a check that failed, or a value Postgres can't
+    // hold (SQLSTATE class 22). That's this write's fault, not the store's.
+    if let sqlx::Error::Database(refused) = &e
+        && (refused.is_check_violation()
+            || refused
+                .code()
+                .is_some_and(|c| c.len() == 5 && c.starts_with("22")))
+    {
+        return StoreError::Invalid;
+    }
     StoreError::Unavailable
 }
 /// The most history one model request may carry, compacted or not.
@@ -243,7 +253,7 @@ async fn command_attachments(
     let files: Option<String> = sqlx::query_scalar("SELECT files FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
         .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(command_id).fetch_optional(&mut **tx).await.map_err(db)?.flatten();
     let files = match files {
-        Some(raw) => serde_json::from_str(&raw).map_err(|_| StoreError::Unavailable)?,
+        Some(raw) => decode(&raw)?,
         None => vec![],
     };
     Ok((command_images(tx, s, session_id, command_id).await?, files))
@@ -1109,6 +1119,30 @@ impl AgentStore {
     }
     /// Marks a queued command running. A command restarted `restart_limit` times in a row without a
     /// new step is parked instead, and `None` returned.
+    /// Fails a queued command that can't be started because its own data can't be read or stored,
+    /// telling its session why, so the next one runs. Nothing of its data is written.
+    pub async fn refuse(&self, command_id: &str, reason: &str) -> StoreResult<()> {
+        let _guard = self.write_guard(4096)?;
+        let mut conn = self.begin().await?;
+        let mut tx = conn.begin_with(self.begin.clone()).await.map_err(db)?;
+        let mut out = Committed::new();
+        let row = sqlx::query("UPDATE commands SET status='failed',error=$1 WHERE command_id=$2 AND status='queued' RETURNING tenant_id,agent_id,session_id,turn_id")
+            .bind(reason).bind(command_id).fetch_optional(&mut *tx).await.map_err(db)?;
+        let Some(row) = row else { return Ok(()) };
+        let scope = UserScope {
+            tenant_id: row.get(0),
+            agent_id: row.get(1),
+            user_id: String::new(),
+        };
+        let (session, turn): (String, String) = (row.get(2), row.get(3));
+        for payload in [
+            json!({"type":"error","turnId":turn,"code":"unsaveable","message":reason}),
+            json!({"type":"run.finished","turnId":turn,"runId":command_id,"status":"failed","usage":{}}),
+        ] {
+            event(&mut tx, &mut out, &scope, &session, payload).await?;
+        }
+        self.commit(tx, out).await
+    }
     pub async fn claim(&self, command_id: &str) -> StoreResult<Option<Work>> {
         let _guard = self.write_guard(4096)?;
         let mut conn = self.begin().await?;

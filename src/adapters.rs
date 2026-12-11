@@ -405,6 +405,7 @@ struct Reply {
     calls: BTreeMap<u64, (String, String, String)>,
     usage: (u64, u64),
     finished: bool,
+    truncated: bool,
 }
 impl Reply {
     /// One SSE line; new text and reasoning are appended to `text` and `thinking`.
@@ -451,6 +452,7 @@ impl Reply {
         }
         if choice["finish_reason"].is_string() {
             self.finished = true;
+            self.truncated = choice["finish_reason"] == "length";
         }
         if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
             self.usage.0 = n;
@@ -488,6 +490,7 @@ impl Reply {
             },
             input_tokens: self.usage.0,
             output_tokens: self.usage.1,
+            truncated: self.truncated,
         })
     }
 }
@@ -521,6 +524,7 @@ pub fn parse_model(data: &[u8]) -> Result<ModelReply, ExecutionError> {
             v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
         );
         reply.finished = true;
+        reply.truncated = v["choices"][0]["finish_reason"] == "length";
     } else {
         let (mut text, mut thinking) = (String::new(), String::new());
         for line in source.lines() {

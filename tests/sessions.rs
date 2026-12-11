@@ -783,6 +783,7 @@ async fn a_replys_thinking_survives_a_restart() {
         },
         input_tokens: 150,
         output_tokens: 20,
+        truncated: false,
     };
     store
         .record_spent(

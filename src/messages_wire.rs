@@ -207,6 +207,7 @@ pub struct Reply {
     cache_write: u64,
     cache_read: u64,
     output: u64,
+    truncated: bool,
     pub finished: bool,
     pub error: Option<StreamError>,
 }
@@ -294,7 +295,12 @@ impl Reply {
                     _ => {}
                 }
             }
-            "message_delta" => self.usage(&v["usage"]),
+            "message_delta" => {
+                self.usage(&v["usage"]);
+                if v["delta"]["stop_reason"] == "max_tokens" {
+                    self.truncated = true;
+                }
+            }
             "message_stop" => self.finished = true,
             "error" => {
                 let kind = v["error"]["type"].as_str().unwrap_or("");
@@ -351,6 +357,7 @@ impl Reply {
             message,
             input_tokens: self.input + self.cache_write + self.cache_read,
             output_tokens: self.output,
+            truncated: self.truncated,
         })
     }
 }
@@ -375,6 +382,7 @@ pub fn parse(v: &Value) -> Result<ModelReply, ExecutionError> {
         );
     }
     reply.usage(&v["usage"]);
+    reply.truncated = v["stop_reason"] == "max_tokens";
     reply.finished = true;
     reply.finish()
 }

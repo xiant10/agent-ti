@@ -52,6 +52,7 @@ fn reply(message: Message) -> ModelReply {
         message,
         input_tokens: 5,
         output_tokens: 2,
+        truncated: false,
     }
 }
 fn spec() -> ExecutionSpec {
@@ -386,4 +387,123 @@ async fn the_first_tool_is_not_asked_for_when_it_is_not_offered() {
             .iter()
             .any(|m| m.content.contains("missing"))
     );
+}
+
+/// Counts what it runs.
+struct Counting(Mutex<Vec<String>>);
+impl ToolPort for Counting {
+    fn invoke<'a>(&'a self, call: ToolCall) -> BoxFuture<'a, Result<ToolOutcome, ExecutionError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(call.id);
+            Ok(ToolOutcome::ok("ran"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_call_the_output_limit_cut_off_is_never_run_and_the_model_is_told_why() {
+    // What arrived of the second call parses, so only the stop reason says it's incomplete.
+    let mut cut = reply(calls(vec![
+        call("whole", "echo", json!({"v": 1})),
+        call("cut", "echo", json!({"v": "rm -rf old"})),
+    ]));
+    cut.truncated = true;
+    let script = Script(Mutex::new(vec![
+        cut,
+        reply(Message::text("assistant", "done")),
+    ]));
+    let ran = Counting(Mutex::new(vec![]));
+    let result = execute(
+        &spec(),
+        vec![Message::text("user", "write it")],
+        echo(),
+        &script,
+        &ran,
+        4096,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*ran.0.lock().unwrap(), ["whole"]);
+    let told = &result.messages[2];
+    assert!(told.is_error && told.tool_call_id.as_deref() == Some("cut"));
+    assert!(
+        told.content.contains("32 tokens") && told.content.contains("a part at a time"),
+        "{}",
+        told.content
+    );
+}
+
+#[tokio::test]
+async fn a_turn_never_ends_in_silence() {
+    let run = async |replies: Vec<ModelReply>| {
+        execute(
+            &spec(),
+            vec![Message::text("user", "make it")],
+            echo(),
+            &Script(Mutex::new(replies)),
+            &Echo,
+            8192,
+        )
+        .await
+        .unwrap()
+        .messages
+    };
+    let empty = || reply(Message::text("assistant", " "));
+    let tool = |id: &str| reply(calls(vec![call(id, "echo", json!({}))]));
+    // Asked once more, also on the last round, which has no other round to use.
+    let last = run(vec![
+        tool("a"),
+        tool("b"),
+        empty(),
+        reply(Message::text("assistant", "Here's where I got.")),
+    ])
+    .await;
+    assert_eq!(last.last().unwrap().content, "Here's where I got.");
+    assert_eq!(last.iter().filter(|m| m.role == "assistant").count(), 3);
+    // Empty twice: the person is told, and what the tools did is kept.
+    let silent = run(vec![tool("a"), empty(), empty()]).await;
+    assert_eq!(silent.last().unwrap().content, NOTHING_SAID);
+    assert_eq!(silent.len(), 3);
+}
+
+#[test]
+fn both_wires_say_when_a_reply_hit_its_limit() {
+    let chat = |reason: &str| {
+        let stream = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "x"}, "finish_reason": reason}]})
+        );
+        let whole = json!({"choices": [{"message": {"content": "x"}, "finish_reason": reason}], "usage": {}});
+        let a = agent_ti::adapters::parse_model(stream.as_bytes())
+            .unwrap()
+            .truncated;
+        let b = agent_ti::adapters::parse_model(whole.to_string().as_bytes())
+            .unwrap()
+            .truncated;
+        assert_eq!(a, b);
+        a
+    };
+    assert!(chat("length") && !chat("stop") && !chat("tool_calls"));
+    let messages = |reason: &str| {
+        let mut r = agent_ti::messages_wire::Reply::default();
+        for e in [
+            json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 9}}),
+            json!({"type": "message_stop"}),
+        ] {
+            r.line(
+                &format!("data: {e}"),
+                &mut String::new(),
+                &mut String::new(),
+            )
+            .unwrap();
+        }
+        let whole = json!({"type": "message", "content": [{"type": "text", "text": "x"}], "stop_reason": reason, "usage": {}});
+        let b = agent_ti::adapters::parse_model(whole.to_string().as_bytes())
+            .unwrap()
+            .truncated;
+        let a = r.finish().unwrap().truncated;
+        assert_eq!(a, b);
+        a
+    };
+    assert!(messages("max_tokens") && !messages("end_turn") && !messages("tool_use"));
 }

@@ -271,6 +271,7 @@ async fn test_dynamic_tool_activation_across_rounds() {
             },
             input_tokens: 10,
             output_tokens: 5,
+            truncated: false,
         },
         // Round 2: Model calls newly activated crm_list_accounts
         ModelReply {
@@ -291,12 +292,14 @@ async fn test_dynamic_tool_activation_across_rounds() {
             },
             input_tokens: 15,
             output_tokens: 5,
+            truncated: false,
         },
         // Round 3: Model outputs final answer
         ModelReply {
             message: Message::text("assistant", "You have two accounts: Acme and Globex."),
             input_tokens: 20,
             output_tokens: 10,
+            truncated: false,
         },
     ]);
 
