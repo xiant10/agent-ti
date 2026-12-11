@@ -41,7 +41,33 @@ impl Summary {
     }
 }
 fn encode(v: &impl serde::Serialize) -> StoreResult<String> {
-    serde_json::to_string(v).map_err(|_| StoreError::Invalid)
+    serde_json::to_string(v)
+        .map(without_nul)
+        .map_err(|_| StoreError::Invalid)
+}
+/// JSON text without its NUL characters. Postgres can't hold one in text or `jsonb`, so a PDF's
+/// text or a tool's output with one would fail the write, and a failed write stops the agent. Only
+/// the escape is dropped: a backslash that is itself escaped before `u0000` is ordinary text.
+fn without_nul(json: String) -> String {
+    const NUL: &str = "\\u0000";
+    if !json.contains(NUL) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json.as_str();
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix(NUL) {
+            rest = after;
+        } else {
+            // An escape is a backslash and one ASCII character, which `\\uXXXX`'s digits follow.
+            out.push_str(&rest[..2]);
+            rest = &rest[2..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 fn decode<T: serde::de::DeserializeOwned>(text: &str) -> StoreResult<T> {
     serde_json::from_str(text).map_err(|_| StoreError::Invalid)
@@ -647,7 +673,9 @@ impl AgentStore {
             }
         }))
     }
-    pub async fn admit(&self, r: Submit) -> StoreResult<Admission> {
+    pub async fn admit(&self, mut r: Submit) -> StoreResult<Admission> {
+        // Postgres text can't hold a NUL either.
+        r.input.retain(|c| c != '\0');
         if !key(&r.request_key)
             || !key(&r.turn_id)
             || (r.input.is_empty() && r.images.is_empty() && r.files.is_empty())
@@ -728,7 +756,7 @@ impl AgentStore {
         let files = if r.files.is_empty() {
             None
         } else {
-            Some(serde_json::to_string(&r.files).map_err(|_| StoreError::Unavailable)?)
+            Some(encode(&r.files)?)
         };
         let ordinal: i64 = sqlx::query_scalar("INSERT INTO commands(tenant_id,agent_id,session_id,command_id,turn_id,request_key,fingerprint,input,traceparent,reply,source,status,when_busy,admitted_by,admitted_at,files) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING ordinal")
             .bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id).bind(&command).bind(&r.turn_id).bind(&r.request_key).bind(&r.fingerprint)
@@ -1862,4 +1890,21 @@ async fn tx_activate_tools(
     }
 
     Ok(ActivationResult { added, evicted })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, encode};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn stored_json_holds_no_nul_and_keeps_everything_else() {
+        let kept = json!({"a": "x\\u0000y", "b": "tab\t \"q\" \u{1} 中文", "c": "\\\\"});
+        assert_eq!(decode::<Value>(&encode(&kept).unwrap()).unwrap(), kept);
+        let stored = encode(&json!({"text": "VDU7JVQ2\0\u{0}0001", "mix": "\\\0\\u0000"})).unwrap();
+        assert_eq!(
+            decode::<Value>(&stored).unwrap(),
+            json!({"text": "VDU7JVQ20001", "mix": "\\\\u0000"})
+        );
+    }
 }

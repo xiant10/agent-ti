@@ -265,3 +265,36 @@ async fn a_prompts_files_go_with_its_message_on_postgres() {
     assert_eq!(user.content, "汇总");
     assert_eq!(user.files, prompt.files);
 }
+
+/// A NUL, as some PDFs' text and any binary a tool prints hold, which Postgres can't store: the
+/// prompt runs, and the run's tool result and answer are kept, all without it.
+#[tokio::test]
+async fn a_nul_in_a_prompt_or_a_result_never_stops_the_agent() {
+    let Some((_, _, a, _)) = pair().await else {
+        return;
+    };
+    let id = a.create(create("ti.r0.nul")).await.unwrap().0.session_id;
+    let mut prompt = submit(&id, "p");
+    prompt.input = "what is\0 due".into();
+    prompt.files = vec![agent_ti_core::FileRef {
+        upload_id: "upl_1".into(),
+        name: "invoice.pdf".into(),
+        path: "uploads/invoice.pdf".into(),
+        mime_type: "application/pdf".into(),
+        size: 9,
+        text: Some("VDU7JVQ2\u{0}0001".into()),
+        excerpt: true,
+    }];
+    a.admit(prompt).await.unwrap();
+    let work = claim_next(&a).await.unwrap();
+    let history = a.history(&work).await.unwrap();
+    let user = history.iter().find(|m| m.role == "user").unwrap();
+    assert_eq!(user.content, "what is due");
+    assert_eq!(user.files[0].text.as_deref(), Some("VDU7JVQ20001"));
+    let mut completion = done("$211\0.60");
+    completion.messages.insert(
+        0,
+        Message::tool("c1", agent_ti_core::ToolOutcome::ok("bin\u{0}ary")),
+    );
+    a.finish(&work, completion).await.unwrap();
+}
