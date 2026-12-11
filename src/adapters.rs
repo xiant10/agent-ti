@@ -54,7 +54,7 @@ fn model_message(m: &Message) -> Value {
         value["tool_calls"] = Value::Array(
             m.tool_calls
                 .iter()
-                .map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}}))
+                .map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":messages_wire::tool_input(&c.arguments).to_string()}}))
                 .collect(),
         );
     }

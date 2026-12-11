@@ -25,7 +25,19 @@ async fn chat(State(f): State<Fakes>, Json(body): Json<Value>) -> Response {
     let slow = body["messages"]
         .as_array()
         .is_some_and(|m| m.last().unwrap()["content"] == "slow");
+    // A long file: the first reply is cut off inside its call's arguments, as a provider cuts it.
+    let cut = body["messages"]
+        .as_array()
+        .is_some_and(|m| m.last().unwrap()["content"] == "write a long file");
     f.model_requests.lock().unwrap().push(body);
+    if cut {
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "workspace_read", "arguments": "{\"path\": \"a.py\""}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 256}})
+        );
+        return ([("content-type", "text/event-stream")], body).into_response();
+    }
     if slow {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
@@ -439,5 +451,37 @@ async fn a_message_that_cant_be_stored_fails_alone() {
     assert!(
         ready.status().is_success(),
         "the agent stopped admitting work"
+    );
+}
+
+/// A call cut off mid-arguments goes back to the model as an object, or the provider refuses the
+/// next request and the run dies, as it did on the demo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_call_goes_back_whole_on_chat_completions() {
+    let (fakes, ti) = start(true, "chat-completions").await;
+    let (session, _) = ti.session().await;
+    let (status, _) = ti.prompt(&session, "p1", json!("write a long file")).await;
+    assert_eq!(status, 200);
+    for _ in 0..200 {
+        if fakes.model_requests.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let requests = fakes.model_requests.lock().unwrap().clone();
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let call = messages
+        .iter()
+        .find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str())
+        .unwrap();
+    assert!(
+        serde_json::from_str::<Value>(call).unwrap().is_object(),
+        "{call}"
+    );
+    let told = messages.last().unwrap();
+    assert_eq!(told["role"], "tool");
+    assert!(
+        told["content"].as_str().unwrap().contains("256 tokens"),
+        "{told}"
     );
 }

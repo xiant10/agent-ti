@@ -44,8 +44,10 @@ fn cache_control(retention: Option<&str>) -> Option<Value> {
     }
 }
 
-/// A tool call's arguments as the object a `tool_use` block carries.
-fn tool_input(arguments: &Value) -> Value {
+/// A past tool call's arguments as the object both wires need: ones that arrived as broken JSON,
+/// as a reply cut off at its limit leaves them, are kept as text inside one. A provider refuses
+/// the whole request over any that isn't an object.
+pub(crate) fn tool_input(arguments: &Value) -> Value {
     match arguments {
         Value::Object(_) => arguments.clone(),
         Value::Null => json!({}),
