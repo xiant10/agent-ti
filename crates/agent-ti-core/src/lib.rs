@@ -63,6 +63,81 @@ pub struct Message {
     /// request carries them as `ImageData`, filled in when the request is built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// A user message's files, in the order given: already in the conversation's workspace, at
+    /// `path`. The model sees a note for each, and the text a part carried; a transcript lists
+    /// them without their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
+}
+/// One file of a user message, as its prompt part named it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FileRef {
+    pub upload_id: String,
+    pub name: String,
+    pub path: String,
+    pub mime_type: String,
+    pub size: u64,
+    /// The file's text, whole, or its beginning when `excerpt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excerpt: bool,
+}
+impl FileRef {
+    /// What the model is told of the file: its name, size, type and where it is.
+    pub fn note(&self) -> String {
+        format!(
+            "[uploaded: {}, {}, {} → {} in your workspace]",
+            self.name,
+            human_size(self.size),
+            self.mime_type,
+            self.path
+        )
+    }
+    /// The note and, when the part carried it, the file's text, marked whole or as its start.
+    pub fn for_model(&self) -> String {
+        let note = self.note();
+        match &self.text {
+            Some(text) if self.excerpt => format!(
+                "{note}\n<file path=\"{}\" complete=\"false\">\n{text}\n</file>\n(This is the beginning of the file; the rest is at {} in your workspace.)",
+                self.path, self.path
+            ),
+            Some(text) => format!(
+                "{note}\n<file path=\"{}\" complete=\"true\">\n{text}\n</file>",
+                self.path
+            ),
+            None => note,
+        }
+    }
+}
+/// A size as people read it: `512 B`, `3.1 KB`, `2.3 MB`.
+pub fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{:.1} MB", b / KB / KB)
+    }
+}
+/// A user message's text as the model reads it: what the person typed, then each file's note and
+/// text. `notes_only` leaves the files' text out, as the archive does.
+pub fn with_files(content: &str, files: &[FileRef], notes_only: bool) -> String {
+    if files.is_empty() {
+        return content.to_owned();
+    }
+    let parts: Vec<String> = files
+        .iter()
+        .map(|f| if notes_only { f.note() } else { f.for_model() })
+        .collect();
+    let files = parts.join("\n\n");
+    if content.is_empty() {
+        files
+    } else {
+        format!("{content}\n\n{files}")
+    }
 }
 /// One image of a user message: its ID in the session's store and its media type. `data`, the
 /// base64 bytes, is filled in only for a model request and never stored with the message.
@@ -91,6 +166,7 @@ impl Message {
             source: None,
             thinking: vec![],
             images: vec![],
+            files: vec![],
         }
     }
     pub fn tool(call_id: &str, outcome: ToolOutcome) -> Self {
@@ -110,6 +186,7 @@ impl Message {
             source: Some(source.into()),
             thinking: vec![],
             images: vec![],
+            files: vec![],
         }
     }
 }

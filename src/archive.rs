@@ -637,19 +637,23 @@ pub async fn run(host: Arc<Host>, agent: Arc<Agent>) {
     }
 }
 
-/// A message's text as archived. The archive keeps no image: a user message's images become
-/// notes in its text, so the record still says how many there were (`contracts/sessions/`).
+/// A message's text as archived. The archive keeps no image and no file's text: a user
+/// message's images and files become notes in its text, so the record still says what there was
+/// (`contracts/sessions/`).
 fn archived_text(msg: &Message) -> String {
     let notes: Vec<String> = msg
         .images
         .iter()
         .map(|i| crate::images::omitted(&i.mime_type))
         .collect();
-    [msg.content.clone(), notes.join(" ")]
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    [
+        agent_ti_core::with_files(&msg.content, &msg.files, true),
+        notes.join(" "),
+    ]
+    .into_iter()
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -675,6 +679,28 @@ mod tests {
         );
         assert!(!text.contains("/9j/"));
         assert_eq!(archived_text(&Message::text("user", "hi")), "hi");
+    }
+
+    #[test]
+    fn an_archived_message_keeps_its_files_notes_and_none_of_their_text() {
+        let msg = Message {
+            files: vec![agent_ti_core::FileRef {
+                upload_id: "upl_1".into(),
+                name: "notes.md".into(),
+                path: "uploads/notes.md".into(),
+                mime_type: "text/markdown".into(),
+                size: 3174,
+                text: Some("# 会议纪要".into()),
+                excerpt: false,
+            }],
+            ..Message::text("user", "看看")
+        };
+        let text = archived_text(&msg);
+        assert_eq!(
+            text,
+            "看看\n\n[uploaded: notes.md, 3.1 KB, text/markdown → uploads/notes.md in your workspace]"
+        );
+        assert!(!text.contains("会议纪要"));
     }
 
     #[test]

@@ -720,3 +720,41 @@ fn memory_names_a_grant_server_and_is_off_with_it() {
     .to_string();
     assert!(error.contains("timeoutMs"), "{error}");
 }
+
+#[test]
+fn uploads_name_a_server_and_are_off_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |url: &str, uploads: &str| {
+        MINIMAL.replace(
+            "\"agent\": \"ti\",",
+            &format!("\"agent\": \"ti\", \"mcpServers\": [{{\"name\": \"workspace\", \"transport\": \"http\", \"url\": \"{url}\"}}], \"uploads\": {uploads},"),
+        )
+    };
+    let load = |text: String| {
+        write(dir.path(), &[("ti/agent.json", &text), ("ti/base.md", "x")]);
+        load_agent(
+            &FileSource::snapshot(&dir.path().join("ti/agent.json")).unwrap(),
+            &env(&[]),
+        )
+    };
+    // Ti with a workspace.
+    let on = load(with(
+        "http://ai-gateway-tools:18095/mcp/workspace",
+        r#"{"server": "workspace"}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        on.uploads,
+        Some(UploadsConfig {
+            server: "workspace".into()
+        })
+    );
+    // No workspace: its server is off, and the agent loads without files.
+    let off = load(with("", r#"{"server": "workspace"}"#)).unwrap();
+    assert_eq!(off.uploads, None);
+    // A name no server has stops startup.
+    let error = load(with("http://x/mcp", r#"{"server": "workspaces"}"#))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uploads.server"), "{error}");
+}

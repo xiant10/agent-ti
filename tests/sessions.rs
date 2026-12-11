@@ -47,6 +47,7 @@ fn submit(s: UserScope, id: &str, key: &str) -> Submit {
         reply: None,
         when_busy: None,
         images: vec![],
+        files: vec![],
     }
 }
 async fn claim_next(store: &AgentStore) -> Option<Work> {
@@ -420,6 +421,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         source: None,
         thinking: vec![],
         images: vec![],
+        files: vec![],
     };
     let tool_msg = agent_ti_core::Message {
         role: "tool".into(),
@@ -430,6 +432,7 @@ async fn test_tool_payload_fetch_and_not_found() {
         source: None,
         thinking: vec![],
         images: vec![],
+        files: vec![],
     };
     store
         .finish(&work, done(vec![assistant_msg, tool_msg]))
@@ -800,6 +803,45 @@ async fn a_replys_thinking_survives_a_restart() {
     let kept: ModelReply = serde_json::from_value(value).unwrap();
     assert_eq!(kept.message, reply.message);
     store.close().await;
+}
+#[tokio::test]
+async fn a_prompts_files_go_with_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("assistant.sqlite")).await;
+    let a = scope("a", "alice");
+    let id = store
+        .create(create(a.clone(), "assistant.r0.files", "c"))
+        .await
+        .unwrap()
+        .0
+        .session_id;
+    let file = |name: &str, text: Option<&str>| agent_ti_core::FileRef {
+        upload_id: format!("upl_{name}"),
+        name: name.into(),
+        path: format!("uploads/{name}"),
+        mime_type: "text/plain".into(),
+        size: 5,
+        text: text.map(str::to_owned),
+        excerpt: false,
+    };
+    // Files alone are a prompt.
+    let mut prompt = submit(a.clone(), &id, "p");
+    prompt.input = String::new();
+    prompt.files = vec![file("a.txt", Some("hello")), file("b.bin", None)];
+    store.admit(prompt.clone()).await.unwrap();
+    // A steered prompt keeps its files too.
+    let mut steer = submit(a.clone(), &id, "s");
+    steer.input = "and this".into();
+    steer.when_busy = Some("steer".into());
+    steer.files = vec![file("c.txt", Some("later"))];
+    let work = claim_next(&store).await.unwrap();
+    store.admit(steer.clone()).await.unwrap();
+    let steered = store.claim_steered(&a, &id).await.unwrap();
+    assert_eq!(steered[0].files, steer.files);
+    let history = store.history(&work).await.unwrap();
+    let user = history.iter().find(|m| m.role == "user").unwrap();
+    assert_eq!(user.content, "");
+    assert_eq!(user.files, prompt.files);
 }
 #[tokio::test]
 async fn a_prompts_images_stay_beside_it_and_go_with_the_session() {

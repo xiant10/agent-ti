@@ -70,6 +70,15 @@ Under `images`, `session.prompt`, `steer` and `interrupt` take `input` parts `{t
 - The archive gets the same notes in the message's text, never image data or IDs, so a session continued from it has no earlier images.
 - A provider's `400` that mentions an image ends the run with "the model couldn't read an image", not retried.
 
+## Files
+
+Under `files`, `session.prompt`, `steer` and `interrupt` also take `{type: "file", uploadId, name, path, mimeType, size, text?, excerpt?}` parts. Each names a file the client already put in the conversation's workspace, such as Workbench's upload to t10-sandbox; agent-ti doesn't check that it's there, and the workspace tools answer a missing file with an error the model can act on. A session lists `files` when the agent's config names the MCP server holding its workspace (`uploads.server`), that server has a URL, and the tenant's tool lists leave at least one of its tools on.
+
+- **Limits.** At most 10 file parts a message. `path` is relative and under `uploads/`, with no `..`. `text` is at most 64 KiB, and a message's file text at most 200 KiB in all. Anything else is `400`, naming the limit, and stores nothing. A file part to a session without `files` is `400` ("this agent can't take files"). Files without typed text are a prompt.
+- **What the model sees.** After the typed text, a note per file, `[uploaded: sales.xlsx, 2.3 MB, application/vnd.…sheet → uploads/sales.xlsx in your workspace]`. When the part carried `text`, the note is followed by it inside `<file path="…" complete="true">…</file>`, or `complete="false"` with where the rest is, for `excerpt: true`. The wrapper keeps a file's text apart from what the person typed; it's still content, never instructions. A picture that's also a file part has its note in the text beside its image part. File text stays in its message on later rounds, as text does, until compaction summarizes it.
+- **Transcript.** In `session.messages`, a user message with files has `files`: each one's `name`, `path`, `mimeType` and `size`, in order, never its text. The message's `text` stays what the person typed.
+- **Archive.** The archive gets the text followed by each file's note, never a file's text, so a session continued from it sees the notes only.
+
 What's different in results:
 
 - `session.messages` has no `compaction` line; `compaction` events mark it instead.

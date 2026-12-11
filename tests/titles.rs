@@ -44,6 +44,7 @@ fn submit(id: &str, key: &str, input: &str, images: Vec<NewImage>) -> Submit {
         reply: None,
         when_busy: None,
         images,
+        files: vec![],
     }
 }
 fn title(s: &Session) -> Option<&str> {

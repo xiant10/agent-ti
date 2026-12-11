@@ -146,6 +146,7 @@ pub async fn run_child(
         reply: None,
         when_busy: None,
         images: vec![],
+        files: vec![],
     };
     if let Err(e) = agent.store.admit(submit).await {
         return ToolOutcome::error(format!("The {label} could not start: {e:?}"));

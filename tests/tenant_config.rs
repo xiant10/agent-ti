@@ -106,6 +106,21 @@ async fn modules(Json(body): Json<Value>) -> impl IntoResponse {
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
+/// The tool gateway's `/mcp/workspace`: its tools carry no module, so the server owns them.
+async fn workspace(Json(body): Json<Value>) -> impl IntoResponse {
+    let result = match body["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "workspace", "version": "1"}})
+        }
+        "tools/list" => json!({"tools": [
+            {"name": "workspace_read", "description": "Read a file.", "inputSchema": {"type": "object"}},
+            {"name": "workspace_exec", "description": "Run a command.", "inputSchema": {"type": "object"}},
+        ]}),
+        _ => json!({}),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+}
+
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -126,7 +141,12 @@ async fn agent(control: &Control) -> Arc<agent_ti::agents::Agent> {
         post(|| async { Json(json!({"access_token": "service-token", "expires_in": 3600})) }),
     ))
     .await;
-    let mcp_url = serve(Router::new().route("/mcp", post(modules))).await;
+    let mcp_url = serve(
+        Router::new()
+            .route("/mcp", post(modules))
+            .route("/workspace", post(workspace)),
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap().keep();
     let agent_dir = dir.join("agent");
@@ -154,7 +174,11 @@ async fn agent(control: &Control) -> Arc<agent_ti::agents::Agent> {
         ],
         "grants": {"url": auth_url, "clientId": "agent-ti", "clientSecret": "s", "actions": ["agent:use"], "audiences": ["agent-ti"]},
         "tenantConfig": {"url": control_url, "keepTools": ["property:property_rules"]},
-        "mcpServers": [{"name": "modules", "transport": "http", "prefix": "", "url": format!("{mcp_url}/mcp")}]
+        "mcpServers": [
+            {"name": "modules", "transport": "http", "prefix": "", "url": format!("{mcp_url}/mcp")},
+            {"name": "workspace", "transport": "http", "prefix": "", "url": format!("{mcp_url}/workspace")}
+        ],
+        "uploads": {"server": "workspace"}
     });
     std::fs::write(agent_dir.join("agent.json"), agent_json.to_string()).unwrap();
     let host_json = json!({
@@ -172,7 +196,33 @@ async fn agent(control: &Control) -> Arc<agent_ti::agents::Agent> {
             .unwrap(),
     );
     agent.relist_server(0, &reqwest::Client::new()).await;
+    agent.relist_server(1, &reqwest::Client::new()).await;
     agent
+}
+
+/// Files follow the workspace's tools: a tenant that turns them all off takes no files, and one
+/// that leaves one on does.
+#[tokio::test]
+async fn files_follow_the_workspace_tools() {
+    let control = Control::default();
+    {
+        let mut configs = control.configs.lock().unwrap();
+        configs.insert(
+            "ten_off".into(),
+            (1, json!({"tools": {"off": ["workspace:*"]}})),
+        );
+        configs.insert(
+            "ten_some".into(),
+            (
+                1,
+                json!({"tools": {"off": ["workspace:*"], "on": ["workspace:workspace_read"]}}),
+            ),
+        );
+    }
+    let agent = agent(&control).await;
+    assert!(!agent.takes_files("ten_off", "usr_ada").await);
+    assert!(agent.takes_files("ten_some", "usr_ada").await);
+    assert!(agent.takes_files("ten_other", "usr_ada").await);
 }
 
 fn acme() -> Value {

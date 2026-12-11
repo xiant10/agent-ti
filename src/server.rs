@@ -5,6 +5,7 @@ use crate::{
     worker::{self, Scheduler},
 };
 use agent_ti_config::HostConfig;
+use agent_ti_core::FileRef;
 use agent_ti_plugin_sdk::{PromptDecision, Turn};
 use agent_ti_store::*;
 use axum::{
@@ -233,12 +234,16 @@ pub(crate) fn reads_images(agent: &Agent, profile: &str) -> bool {
         .and_then(|p| agent.config.models.get(&p.model))
         .is_some_and(|m| m.images)
 }
-/// What an agent's sessions support: every session's, `archive` when it ships to one, and
-/// `images` when its default profile's model reads them.
+/// What an agent's sessions support: every session's, `archive` when it ships to one,
+/// `images` when its default profile's model reads them, and `files` when it names the server
+/// holding its workspace.
 fn capabilities(agent: &Agent) -> Vec<&'static str> {
     let mut out = CAPABILITIES.to_vec();
     if reads_images(agent, &agent.config.default_profile) {
         out.push("images");
+    }
+    if agent.config.uploads.is_some() {
+        out.push("files");
     }
     if agent.archive.is_some() {
         out.push("archive");
@@ -248,7 +253,8 @@ fn capabilities(agent: &Agent) -> Vec<&'static str> {
     }
     out
 }
-fn session_value(agent: &Agent, s: Session) -> Value {
+/// `files` is whether the caller's tenant leaves the workspace's tools on (`Agent::takes_files`).
+fn session_value(agent: &Agent, s: Session, files: bool) -> Value {
     let parked = s.parked;
     // `images` follows this session's profile, which may not be the default; otherwise the list
     // is the manifest's, in its order.
@@ -259,6 +265,9 @@ fn session_value(agent: &Agent, s: Session) -> Value {
         if reads {
             caps.push("images");
         }
+    }
+    if !files {
+        caps.retain(|c| *c != "files");
     }
     let mut v = serde_json::to_value(s).unwrap();
     v["capabilities"] = json!(caps);
@@ -422,11 +431,57 @@ struct Rpc {
 pub(crate) const MAX_IMAGES: usize = 4;
 pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-/// A prompt's text and images, as agent-pi takes them: a string, or text and image parts.
-fn prompt_input(value: &Value) -> Result<(String, Vec<NewImage>), String> {
+/// Files one message may name, the text one file's part may carry, and all of a message's file
+/// text together (`docs/api.md`, "Files").
+pub(crate) const MAX_FILES: usize = 10;
+pub(crate) const MAX_FILE_TEXT: usize = 64 * 1024;
+pub(crate) const MAX_FILES_TEXT: usize = 200 * 1024;
+/// A file part: an upload already in the conversation's workspace, under `uploads/`.
+fn file_part(part: &Value) -> Result<FileRef, String> {
+    let field = |name: &str, max: usize| -> Result<String, String> {
+        part[name]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("a file part needs {name}"))
+    };
+    let path = field("path", 1024)?;
+    let inside = path.strip_prefix("uploads/").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|s| !s.is_empty() && s != "." && s != "..")
+    });
+    if !inside || path.contains('\\') {
+        return Err("a file's path is under uploads/, such as uploads/report.pdf".into());
+    }
+    let text = match &part["text"] {
+        Value::Null => None,
+        Value::String(t) if t.len() <= MAX_FILE_TEXT => Some(t.clone()),
+        Value::String(_) => {
+            return Err(format!(
+                "a file's text may be at most {} KiB",
+                MAX_FILE_TEXT >> 10
+            ));
+        }
+        _ => return Err("a file's text is a string".into()),
+    };
+    Ok(FileRef {
+        upload_id: field("uploadId", 128)?,
+        name: field("name", 255)?,
+        path,
+        mime_type: field("mimeType", 255)?,
+        size: part["size"].as_u64().ok_or("a file part needs size")?,
+        excerpt: text.is_some() && part["excerpt"].as_bool().unwrap_or(false),
+        text,
+    })
+}
+/// A prompt's text, images and files, as agent-pi takes them: a string, or text, image and file
+/// parts.
+fn prompt_input(value: &Value) -> Result<(String, Vec<NewImage>, Vec<FileRef>), String> {
     use base64::Engine;
     if let Some(text) = value.as_str() {
-        return Ok((text.into(), vec![]));
+        return Ok((text.into(), vec![], vec![]));
     }
     let parts = value
         .as_array()
@@ -434,8 +489,25 @@ fn prompt_input(value: &Value) -> Result<(String, Vec<NewImage>), String> {
         .ok_or("input must be text")?;
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut files: Vec<FileRef> = Vec::new();
     for part in parts {
         match part["type"].as_str() {
+            Some("file") => {
+                files.push(file_part(part)?);
+                if files.len() > MAX_FILES {
+                    return Err(format!("a message may carry at most {MAX_FILES} files"));
+                }
+                let all: usize = files
+                    .iter()
+                    .map(|f| f.text.as_ref().map_or(0, String::len))
+                    .sum();
+                if all > MAX_FILES_TEXT {
+                    return Err(format!(
+                        "a message's files may carry at most {} KiB of text",
+                        MAX_FILES_TEXT >> 10
+                    ));
+                }
+            }
             Some("text") => text.push_str(part["text"].as_str().ok_or("invalid text block")?),
             Some("image") => {
                 let mime_type = part["mimeType"].as_str().unwrap_or_default();
@@ -470,10 +542,10 @@ fn prompt_input(value: &Value) -> Result<(String, Vec<NewImage>), String> {
                     return Err(format!("a message may carry at most {MAX_IMAGES} images"));
                 }
             }
-            _ => return Err("input parts are text or image".into()),
+            _ => return Err("input parts are text, image or file".into()),
         }
     }
-    Ok((text, images))
+    Ok((text, images, files))
 }
 async fn rpc_default(State(host): State<Arc<Host>>, headers: HeaderMap, body: Bytes) -> Response {
     rpc(host, None, headers, body).await
@@ -613,10 +685,13 @@ async fn prompt(
             "whenBusy must be followUp, steer, or reject",
         ));
     }
-    let (input, images) =
+    let (input, images, files) =
         prompt_input(&params["input"]).map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?;
-    if input.is_empty() && images.is_empty() {
+    if input.is_empty() && images.is_empty() && files.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "input is empty"));
+    }
+    if !files.is_empty() && !agent.takes_files(&s.tenant_id, &s.user_id).await {
+        return Err(fail(StatusCode::BAD_REQUEST, "this agent can't take files"));
     }
     if input.chars().count() > agent.config.limits.max_input_chars {
         return Err(fail(
@@ -651,6 +726,9 @@ async fn prompt(
                 .map(|i| format!("{}:{}", i.mime_type, digest(&json!(i.data))))
                 .collect::<Vec<_>>()
         );
+    }
+    if !files.is_empty() {
+        fingerprinted["files"] = json!(files);
     }
     let fingerprint = digest(&fingerprinted);
     if let Some(prior) = agent
@@ -834,6 +912,7 @@ async fn prompt(
         reply,
         when_busy,
         images,
+        files,
     };
     let admission = agent.store.admit(submit).await.map_err(storage)?;
     if let (Some(r), true, false) = (&admission.reply, admission.placed, admission.duplicate) {
@@ -1030,15 +1109,32 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
     }
     let result: StoreResult<Value> = match r.method.as_str() {
         "session.create" => {
-            if agent.archive.as_ref().is_some_and(|a| a.draining.load(Ordering::SeqCst)) {
-                return fail(StatusCode::SERVICE_UNAVAILABLE, "draining into the archive: new sessions go to another replica");
+            if agent
+                .archive
+                .as_ref()
+                .is_some_and(|a| a.draining.load(Ordering::SeqCst))
+            {
+                return fail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "draining into the archive: new sessions go to another replica",
+                );
             }
-            let profile = r.params["profile"].as_str().unwrap_or(&agent.config.default_profile).to_owned();
+            let profile = r.params["profile"]
+                .as_str()
+                .unwrap_or(&agent.config.default_profile)
+                .to_owned();
             if !agent.config.profiles.contains_key(&profile) {
                 return fail(StatusCode::BAD_REQUEST, "unknown profile");
             }
-            let id = format!("{}.{}.{}", agent.name, agent.instance_id, uuid::Uuid::new_v4().simple());
-            let key = header(&headers, "agent-request-id").map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let id = format!(
+                "{}.{}.{}",
+                agent.name,
+                agent.instance_id,
+                uuid::Uuid::new_v4().simple()
+            );
+            let key = header(&headers, "agent-request-id")
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             // The tenant's model is recorded with the session, as its profile is, so a later
             // version doesn't move an existing conversation to another model.
             let mut origin = p.origin();
@@ -1052,7 +1148,12 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             if let Some(ref tc) = agent.tenant_config {
                 let draft = metadata["configDraft"].as_bool() == Some(true);
                 let config = if draft {
-                    tc.draft(&s.tenant_id, crate::simulate::draft_author(&metadata, &s.user_id), &s.user_id).await
+                    tc.draft(
+                        &s.tenant_id,
+                        crate::simulate::draft_author(&metadata, &s.user_id),
+                        &s.user_id,
+                    )
+                    .await
                 } else {
                     tc.for_principal(&s.tenant_id, &s.user_id).await
                 };
@@ -1075,7 +1176,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             let created = match r.params["continuesFrom"].as_str() {
                 Some(from) => {
                     let Some(archive) = &agent.archive else {
-                        return fail(StatusCode::BAD_REQUEST, "continuesFrom needs the archive capability");
+                        return fail(
+                            StatusCode::BAD_REQUEST,
+                            "continuesFrom needs the archive capability",
+                        );
                     };
                     if from.len() > 256 {
                         return fail(StatusCode::BAD_REQUEST, "continuesFrom is a session ID");
@@ -1085,17 +1189,26 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                     }
                     match archive.continue_from(&p.token, from).await {
                         Ok(history) => agent.store.create_continued(request, from, &history).await,
-                        Err(crate::archive::Continue::NotFound) => return storage(StoreError::NotFound),
-                        Err(crate::archive::Continue::Continued(by)) => return continued(r.id, &by),
+                        Err(crate::archive::Continue::NotFound) => {
+                            return storage(StoreError::NotFound);
+                        }
+                        Err(crate::archive::Continue::Continued(by)) => {
+                            return continued(r.id, &by);
+                        }
                         Err(crate::archive::Continue::Unavailable(e)) => {
                             tracing::warn!(error = %e, "archive unavailable for a continuation");
-                            return fail(StatusCode::SERVICE_UNAVAILABLE, "the archive can't be reached");
+                            return fail(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "the archive can't be reached",
+                            );
                         }
                     }
                 }
                 None => agent.store.create(request).await,
             };
-            if created.is_ok() && let Some(archive) = &agent.archive {
+            if created.is_ok()
+                && let Some(archive) = &agent.archive
+            {
                 archive.nudge();
             }
             return match created {
@@ -1106,7 +1219,9 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                             && !p.token.is_empty()
                         {
                             let traceparent = header(&headers, "traceparent");
-                            if let Err(e) = broker.attach(&agent.store, &s, &id, &p, traceparent).await {
+                            if let Err(e) =
+                                broker.attach(&agent.store, &s, &id, &p, traceparent).await
+                            {
                                 tracing::warn!(session_id = %id, error = %e, "grant attach failed on session create");
                             }
                         }
@@ -1117,10 +1232,7 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                                 pinned: pinned.clone(),
                                 max_active: profile_cfg.max_active_tools as usize,
                             };
-                            let _ = agent
-                                .store
-                                .activate_tools(&s, &id, &pinned, &policy)
-                                .await;
+                            let _ = agent.store.activate_tools(&s, &id, &pinned, &policy).await;
                         }
                         for plugin in &agent.plugins {
                             let state_adapter = Arc::new(SessionStateAdapter {
@@ -1145,27 +1257,38 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                                 history: history_adapter,
                             };
                             let limit = Duration::from_millis(host.config.limits.hook_timeout_ms);
-                            if let Err(e) = crate::plugins::within(limit, "session_created", plugin.session_created(&ctx)).await {
+                            if let Err(e) = crate::plugins::within(
+                                limit,
+                                "session_created",
+                                plugin.session_created(&ctx),
+                            )
+                            .await
+                            {
                                 tracing::warn!(agent = %agent.name, plugin = plugin.name(), error = %e, "session_created failed");
                             }
                         }
                     }
-                    ok(r.id, session_value(&agent, session), Some(&id))
+                    let files = agent.takes_files(&s.tenant_id, &s.user_id).await;
+                    ok(r.id, session_value(&agent, session, files), Some(&id))
                 }
                 Err(e) => storage(e),
             };
         }
-        "session.list" => agent.store.list(&s, r.params["after"].as_str().unwrap_or(""), r.params["limit"].as_u64().unwrap_or(50).min(100) as u32).await.map(|sessions| {
+        "session.list" => {
+            let files = agent.takes_files(&s.tenant_id, &s.user_id).await;
+            agent.store.list(&s, r.params["after"].as_str().unwrap_or(""), r.params["limit"].as_u64().unwrap_or(50).min(100) as u32).await.map(|sessions| {
             let next = sessions.last().map(|s| s.session_id.clone());
-            json!({"sessions":sessions.into_iter().map(|x| session_value(&agent, x)).collect::<Vec<_>>(),"nextCursor":next})
-        }),
+            json!({"sessions":sessions.into_iter().map(|x| session_value(&agent, x, files)).collect::<Vec<_>>(),"nextCursor":next})
+            })
+        }
         "session.get" => match agent.store.state(&s, &session_id).await {
             Ok(state) => match agent.store.tasks(&s, &session_id).await {
                 Ok(tasks) => {
                     let spent = agent.store.usage(&s, &session_id).await.unwrap_or_default();
+                    let files = agent.takes_files(&s.tenant_id, &s.user_id).await;
                     agent.store.children(&s, &session_id).await.map(|children| {
                         let profile = state.session.profile.clone();
-                        let mut value = session_value(&agent, state.session);
+                        let mut value = session_value(&agent, state.session, files);
                         value["subagents"] = json!(children);
                         value["tasks"] = json!(tasks);
                         for task in value["tasks"].as_array_mut().into_iter().flatten() {
@@ -1174,9 +1297,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                                 task["usage"] = usage_value(*used);
                             }
                         }
-                        let task_total = spent.tasks.iter().fold((0, 0), |sum, (_, used)| {
-                            (sum.0 + used.0, sum.1 + used.1)
-                        });
+                        let task_total = spent
+                            .tasks
+                            .iter()
+                            .fold((0, 0), |sum, (_, used)| (sum.0 + used.0, sum.1 + used.1));
                         value["taskUsage"] = usage_value(task_total);
                         let model = agent
                             .config
@@ -1198,7 +1322,12 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
         "session.image" => {
             let image_id = match r.params.get("imageId") {
                 Some(Value::String(id)) if !id.is_empty() && id.len() <= 64 => id.as_str(),
-                _ => return fail(StatusCode::BAD_REQUEST, "imageId must be a non-empty string"),
+                _ => {
+                    return fail(
+                        StatusCode::BAD_REQUEST,
+                        "imageId must be a non-empty string",
+                    );
+                }
             };
             match agent.store.image(&s, &session_id, image_id).await {
                 Ok(Some((mime_type, data))) => Ok(json!({"mimeType": mime_type, "data": data})),
@@ -1220,7 +1349,11 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
         "session.messages" => {
             let before = match r.params.get("cursor") {
                 None | Some(Value::Null) => i64::MAX,
-                Some(Value::String(cursor)) => match cursor.strip_prefix(&format!("{session_id}:")).and_then(|n| n.parse::<i64>().ok()).filter(|n| *n > 0) {
+                Some(Value::String(cursor)) => match cursor
+                    .strip_prefix(&format!("{session_id}:"))
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                {
                     Some(n) => n,
                     None => return fail(StatusCode::BAD_REQUEST, "invalid transcript cursor"),
                 },
@@ -1266,6 +1399,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                                 value["usage"] = usage_value(spent);
                             }
                             value["text"] = json!(without_note(&e.message.content));
+                            if !e.message.files.is_empty() {
+                                // What was attached, never the text a part carried.
+                                value["files"] = json!(e.message.files.iter().map(|f| json!({"name":f.name,"path":f.path,"mimeType":f.mime_type,"size":f.size})).collect::<Vec<_>>());
+                            }
                             if !e.message.images.is_empty() {
                                 value["images"] = json!(e.message.images.len());
                                 value["imageIds"] = json!(e.message.images.iter().map(|i| &i.id).collect::<Vec<_>>());
@@ -1293,14 +1430,32 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 Ok(None) => r.params.get("metadata").cloned(),
                 Err(message) => return fail(StatusCode::BAD_REQUEST, message),
             };
-            let metadata = match metadata.map(|m| crate::simulate::keep_fixed(&current, m)).transpose() {
+            let metadata = match metadata
+                .map(|m| crate::simulate::keep_fixed(&current, m))
+                .transpose()
+            {
                 Ok(m) => m,
                 Err(message) => return fail(StatusCode::BAD_REQUEST, message),
             };
-            agent.store.update(&s, &session_id, r.params["name"].as_str().map(str::to_owned), metadata, false).await.map(|x| session_value(&agent, x))
+            let files = agent.takes_files(&s.tenant_id, &s.user_id).await;
+            agent
+                .store
+                .update(
+                    &s,
+                    &session_id,
+                    r.params["name"].as_str().map(str::to_owned),
+                    metadata,
+                    false,
+                )
+                .await
+                .map(|x| session_value(&agent, x, files))
         }
         "session.close" => {
-            let res = agent.store.update(&s, &session_id, None, None, true).await.map(|_| json!({"closed":true}));
+            let res = agent
+                .store
+                .update(&s, &session_id, None, None, true)
+                .await
+                .map(|_| json!({"closed":true}));
             if res.is_ok() {
                 // A plain close would leave background children running.
                 crate::tasks::end_all(&host, &agent, &s, &session_id).await;
@@ -1330,7 +1485,10 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                         history: history_adapter,
                     };
                     let limit = Duration::from_millis(host.config.limits.hook_timeout_ms);
-                    if let Err(e) = crate::plugins::within(limit, "session_closed", plugin.session_closed(&ctx)).await {
+                    if let Err(e) =
+                        crate::plugins::within(limit, "session_closed", plugin.session_closed(&ctx))
+                            .await
+                    {
                         tracing::warn!(agent = %agent.name, plugin = plugin.name(), error = %e, "session_closed failed");
                     }
                 }
@@ -1338,7 +1496,18 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             res
         }
         "session.prompt" => {
-            match prompt(&host, &agent, s.clone(), &session_id, &r.params, &headers, None, &p).await {
+            match prompt(
+                &host,
+                &agent,
+                s.clone(),
+                &session_id,
+                &r.params,
+                &headers,
+                None,
+                &p,
+            )
+            .await
+            {
                 Ok(value) => Ok(value),
                 Err(response) => return response,
             }
@@ -1347,7 +1516,18 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             if r.params.get("input").is_none() || r.params["input"].is_null() {
                 return fail(StatusCode::BAD_REQUEST, "input required");
             }
-            match prompt(&host, &agent, s.clone(), &session_id, &r.params, &headers, Some("steer"), &p).await {
+            match prompt(
+                &host,
+                &agent,
+                s.clone(),
+                &session_id,
+                &r.params,
+                &headers,
+                Some("steer"),
+                &p,
+            )
+            .await
+            {
                 Ok(val) => {
                     let placement = val["placement"].as_str().unwrap_or("queued");
                     if val.get("answeredBy").is_some() {
@@ -1374,10 +1554,16 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 && dt != "abort"
                 && dt != "steer"
             {
-                return fail(StatusCode::BAD_REQUEST, "duringTools must be abort or steer");
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "duringTools must be abort or steer",
+                );
             }
             if r.params.get("input").is_none() || r.params["input"].is_null() {
-                let key = r.params["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let key = r.params["requestId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let running = match agent.store.cancel(&s, &session_id, &key).await {
                     Ok(r) => r,
                     Err(e) => return storage(e),
@@ -1389,9 +1575,22 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 host.scheduler.wake();
                 Ok(json!({"aborted": true}))
             } else {
-                let in_tools = host.scheduler.is_running_tools(&agent.name, &s.tenant_id, &session_id);
+                let in_tools =
+                    host.scheduler
+                        .is_running_tools(&agent.name, &s.tenant_id, &session_id);
                 if during_tools == Some("steer") && in_tools {
-                    match prompt(&host, &agent, s.clone(), &session_id, &r.params, &headers, Some("steer"), &p).await {
+                    match prompt(
+                        &host,
+                        &agent,
+                        s.clone(),
+                        &session_id,
+                        &r.params,
+                        &headers,
+                        Some("steer"),
+                        &p,
+                    )
+                    .await
+                    {
                         Ok(val) => Ok(val),
                         Err(res) => return res,
                     }
@@ -1417,7 +1616,18 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                         }
                         host.scheduler.wake();
                     }
-                    match prompt(&host, &agent, s.clone(), &session_id, &r.params, &headers, None, &p).await {
+                    match prompt(
+                        &host,
+                        &agent,
+                        s.clone(),
+                        &session_id,
+                        &r.params,
+                        &headers,
+                        None,
+                        &p,
+                    )
+                    .await
+                    {
                         Ok(val) => Ok(val),
                         Err(res) => return res,
                     }
@@ -1438,7 +1648,20 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
                 && !params.dry_run
                 && header(&headers, "accept").is_some_and(|a| a.contains("text/event-stream"));
             if streamed {
-                return greet_stream(GreetCall { host: host.clone(), agent: agent.clone(), principal: p.clone(), scope: s.clone(), session_id: session_id.clone(), state, tenant, params, traceparent }, r.id);
+                return greet_stream(
+                    GreetCall {
+                        host: host.clone(),
+                        agent: agent.clone(),
+                        principal: p.clone(),
+                        scope: s.clone(),
+                        session_id: session_id.clone(),
+                        state,
+                        tenant,
+                        params,
+                        traceparent,
+                    },
+                    r.id,
+                );
             }
             let value = crate::greeting::Greeting {
                 host: &host,
@@ -1456,23 +1679,28 @@ async fn rpc(host: Arc<Host>, name: Option<String>, headers: HeaderMap, body: By
             .await;
             Ok(value)
         }
-        "session.retry" => {
-            agent.store.retry(&s, &session_id).await.map(|count| {
-                host.scheduler.wake();
-                json!({"retried": count})
-            })
-        }
+        "session.retry" => agent.store.retry(&s, &session_id).await.map(|count| {
+            host.scheduler.wake();
+            json!({"retried": count})
+        }),
         "session.cancel" => {
-            let key = r.params["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let key = r.params["requestId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             // `tasks: true` ends background tasks too; a plain cancel leaves them, as agent-pi.
             if r.params["tasks"] == true {
                 crate::tasks::end_all(&host, &agent, &s, &session_id).await;
             }
-            agent.store.cancel(&s, &session_id, &key).await.map(|running| {
-                host.scheduler.cancel(&running);
-                host.scheduler.wake();
-                json!({"cancelled":true})
-            })
+            agent
+                .store
+                .cancel(&s, &session_id, &key)
+                .await
+                .map(|running| {
+                    host.scheduler.cancel(&running);
+                    host.scheduler.wake();
+                    json!({"cancelled":true})
+                })
         }
         _ => {
             for plugin in &agent.plugins {
@@ -1795,7 +2023,8 @@ async fn open_event_stream(
             _ => {
                 let busy = agent.store.state(&s, &id).await.map(|st| st.busy).unwrap_or(state.busy);
                 let tasks = agent.store.tasks(&s, &id).await.unwrap_or_default();
-                let mut payload = json!({"type":"snapshot","session":session_value(&agent, state.session),"busy":busy,"highWater":high_water,"partialText":partial.as_ref().map_or("", |p| p.text.as_str()),"inbox":[],"tasks":tasks});
+                let files = agent.takes_files(&s.tenant_id, &s.user_id).await;
+                let mut payload = json!({"type":"snapshot","session":session_value(&agent, state.session, files),"busy":busy,"highWater":high_water,"partialText":partial.as_ref().map_or("", |p| p.text.as_str()),"inbox":[],"tasks":tasks});
                 if let Some(partial) = &partial {
                     payload["partial"] = partial.value();
                 }

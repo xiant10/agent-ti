@@ -31,10 +31,19 @@ pub struct AgentConfig {
     pub variables: BTreeMap<String, crate::VariableConfig>,
     /// The memory block each turn reads from t10-memory (`docs/memory.md`); `None` reads none.
     pub memory: Option<MemoryConfig>,
+    /// The MCP server holding a conversation's workspace, where a client puts the files a person
+    /// attaches (`docs/api.md`, "Files"); `None` takes no files.
+    pub uploads: Option<UploadsConfig>,
     /// Fields accepted for agent-pi compatibility whose feature isn't ported, for startup warnings.
     pub unported: Vec<String>,
     /// Host settings present in the file; the host file's values apply.
     pub host_fields: Vec<String>,
+}
+
+/// Where uploaded files are: the workspace on one of the agent's MCP servers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadsConfig {
+    pub server: String,
 }
 
 /// Where a turn's memory block comes from: `memory_context` on one of the agent's grant MCP
@@ -336,6 +345,7 @@ const TOP: &[&str] = &[
     "greeting",
     "variables",
     "memory",
+    "uploads",
     "mcpEndpoint",
     "http",
     "durable",
@@ -1276,6 +1286,18 @@ pub fn load_agent(
         }
         _ => None,
     };
+    let uploads_section = r.optional_object(top.get("uploads"), "uploads", &["server"])?;
+    let uploads = match r.optional_string(uploads_section.get("server"), "uploads.server")? {
+        // Its server is turned off here: no workspace, so no files.
+        Some(server) if servers_off.contains(&server) => None,
+        Some(server) if !server.is_empty() => {
+            if !mcp_servers.iter().any(|m| m.name == server) {
+                return r.fail("uploads.server", "names one of mcpServers");
+            }
+            Some(UploadsConfig { server })
+        }
+        _ => None,
+    };
     let bundle = r.optional_string(top.get("bundle"), "bundle")?;
     let variables = crate::greeting::variables(&r, top.get("variables"), "variables")?;
     let greeting = crate::greeting::greeting(
@@ -1307,6 +1329,7 @@ pub fn load_agent(
         greeting,
         variables,
         memory,
+        uploads,
         unported,
         host_fields,
     })

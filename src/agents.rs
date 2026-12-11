@@ -971,6 +971,31 @@ impl Agent {
         pinned
     }
 
+    /// Whether a principal's sessions take files: the agent names the server holding its
+    /// workspace (`uploads.server`), and the tenant's tool lists leave one of that server's tools
+    /// on. A server whose tools aren't known yet counts as on.
+    pub async fn takes_files(&self, tenant: &str, principal: &str) -> bool {
+        let Some(uploads) = &self.config.uploads else {
+            return false;
+        };
+        let config = match &self.tenant_config {
+            Some(tc) if !tenant.is_empty() => Some(tc.for_principal(tenant, principal).await),
+            _ => None,
+        };
+        let tools: Vec<_> = self
+            .catalog_tools(tenant)
+            .await
+            .into_iter()
+            .filter(|t| t.server == uploads.server)
+            .collect();
+        tools.is_empty()
+            || tools.iter().any(|t| {
+                config
+                    .as_deref()
+                    .is_none_or(|c| c.allows(t.owner.as_deref(), &t.mcp_name))
+            })
+    }
+
     pub async fn catalog_tools(&self, tenant: &str) -> Vec<crate::catalog::CatalogTool> {
         let mut tools = Vec::new();
         {

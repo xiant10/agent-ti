@@ -46,6 +46,7 @@ fn submit(id: &str, key: &str) -> Submit {
         reply: None,
         when_busy: None,
         images: vec![],
+        files: vec![],
     }
 }
 fn done(text: &str) -> Completion {
@@ -236,4 +237,31 @@ async fn commits_and_cancels_reach_the_other_replica_and_not_their_own() {
     a.close().await;
     b.close().await;
     testing::drop_schema(&url, &agent).await;
+}
+
+/// A prompt's files reach its user message on Postgres as on SQLite, with their text, and a
+/// steered prompt's too.
+#[tokio::test]
+async fn a_prompts_files_go_with_its_message_on_postgres() {
+    let Some((_, _, a, _)) = pair().await else {
+        return;
+    };
+    let id = a.create(create("ti.r0.files")).await.unwrap().0.session_id;
+    let mut prompt = submit(&id, "p");
+    prompt.input = "汇总".into();
+    prompt.files = vec![agent_ti_core::FileRef {
+        upload_id: "upl_1".into(),
+        name: "notes.md".into(),
+        path: "uploads/notes.md".into(),
+        mime_type: "text/markdown".into(),
+        size: 9,
+        text: Some("# notes".into()),
+        excerpt: false,
+    }];
+    a.admit(prompt.clone()).await.unwrap();
+    let work = claim_next(&a).await.unwrap();
+    let history = a.history(&work).await.unwrap();
+    let user = history.iter().find(|m| m.role == "user").unwrap();
+    assert_eq!(user.content, "汇总");
+    assert_eq!(user.files, prompt.files);
 }

@@ -1,6 +1,6 @@
 //! One agent's SQLite journal: sessions, commands, steps, messages and events. One process owns
 //! the file, enforced by an OS lock, and the file records its agent.
-use agent_ti_core::{ImageRef, Message};
+use agent_ti_core::{FileRef, ImageRef, Message};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,6 +198,8 @@ pub struct Submit {
     pub when_busy: Option<String>,
     /// The prompt's images, stored with its command in the same transaction.
     pub images: Vec<NewImage>,
+    /// The prompt's files, already in the conversation's workspace, stored with its command.
+    pub files: Vec<agent_ti_core::FileRef>,
 }
 /// An image as a prompt gives it: its media type and base64 bytes.
 #[derive(Clone, Debug)]

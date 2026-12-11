@@ -150,14 +150,16 @@ pub fn serialize(messages: &[&Message]) -> String {
     let mut parts = Vec::new();
     for m in messages {
         match m.role.as_str() {
-            "user" if !m.content.is_empty() || !m.images.is_empty() => {
+            "user" if !m.content.is_empty() || !m.images.is_empty() || !m.files.is_empty() => {
                 // A summary holds no image, only that there was one.
                 let notes: Vec<String> = m
                     .images
                     .iter()
                     .map(|i| crate::images::omitted(&i.mime_type))
                     .collect();
-                let text = [m.content.clone(), notes.join(" ")]
+                // Files' text is summarized like any other text.
+                let typed = agent_ti_core::with_files(&m.content, &m.files, false);
+                let text = [typed, notes.join(" ")]
                     .into_iter()
                     .filter(|t| !t.is_empty())
                     .collect::<Vec<_>>()

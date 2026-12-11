@@ -184,10 +184,15 @@ async fn reply_events(
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
 }
-fn user_message(input: &str, reply: Option<&Reply>, images: Vec<ImageRef>) -> Message {
+fn user_message(
+    input: &str,
+    reply: Option<&Reply>,
+    (images, files): (Vec<ImageRef>, Vec<FileRef>),
+) -> Message {
     Message {
         source: reply.map(|r| r.source.clone()),
         images,
+        files,
         ..Message::text("user", input)
     }
 }
@@ -201,6 +206,21 @@ fn without_image_data(m: &Message) -> std::borrow::Cow<'_, Message> {
         image.data = None;
     }
     std::borrow::Cow::Owned(owned)
+}
+/// A command's images and files, in the order its prompt gave them.
+async fn command_attachments(
+    tx: &mut Transaction<'_, Any>,
+    s: &UserScope,
+    session_id: &str,
+    command_id: &str,
+) -> StoreResult<(Vec<ImageRef>, Vec<FileRef>)> {
+    let files: Option<String> = sqlx::query_scalar("SELECT files FROM commands WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
+        .bind(&s.tenant_id).bind(&s.agent_id).bind(session_id).bind(command_id).fetch_optional(&mut **tx).await.map_err(db)?.flatten();
+    let files = match files {
+        Some(raw) => serde_json::from_str(&raw).map_err(|_| StoreError::Unavailable)?,
+        None => vec![],
+    };
+    Ok((command_images(tx, s, session_id, command_id).await?, files))
 }
 /// A command's images, in the order its prompt gave them.
 async fn command_images(
@@ -630,12 +650,16 @@ impl AgentStore {
     pub async fn admit(&self, r: Submit) -> StoreResult<Admission> {
         if !key(&r.request_key)
             || !key(&r.turn_id)
-            || (r.input.is_empty() && r.images.is_empty())
+            || (r.input.is_empty() && r.images.is_empty() && r.files.is_empty())
             || r.input.len() > self.limits.max_input_bytes
         {
             return Err(StoreError::Invalid);
         }
-        let images: usize = r.images.iter().map(|i| i.data.len()).sum();
+        let images: usize = r.images.iter().map(|i| i.data.len()).sum::<usize>()
+            + r.files
+                .iter()
+                .map(|f| f.text.as_ref().map_or(0, String::len) + 512)
+                .sum::<usize>();
         let _guard = self.write_guard(
             r.input.len() + images + r.reply.as_ref().map_or(0, |p| p.text.len()) + 4096,
         )?;
@@ -701,13 +725,19 @@ impl AgentStore {
             Some("reject") => "reject",
             _ => "queue",
         };
-        let ordinal: i64 = sqlx::query_scalar("INSERT INTO commands(tenant_id,agent_id,session_id,command_id,turn_id,request_key,fingerprint,input,traceparent,reply,source,status,when_busy,admitted_by,admitted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING ordinal")
+        let files = if r.files.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&r.files).map_err(|_| StoreError::Unavailable)?)
+        };
+        let ordinal: i64 = sqlx::query_scalar("INSERT INTO commands(tenant_id,agent_id,session_id,command_id,turn_id,request_key,fingerprint,input,traceparent,reply,source,status,when_busy,admitted_by,admitted_at,files) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING ordinal")
             .bind(&r.scope.tenant_id).bind(&r.scope.agent_id).bind(&r.session_id).bind(&command).bind(&r.turn_id).bind(&r.request_key).bind(&r.fingerprint)
             .bind(&r.input).bind(&r.traceparent).bind(r.reply.as_ref().map(|p| &p.text)).bind(r.reply.as_ref().map(|p| &p.source))
             .bind(if placed { "completed" } else { "queued" })
             .bind(when_busy)
             .bind(self.replica_name())
             .bind(now_ms())
+            .bind(files)
             .fetch_one(&mut *tx).await.map_err(db)?;
         for (position, image) in r.images.iter().enumerate() {
             sqlx::query("INSERT INTO session_images(tenant_id,agent_id,session_id,image_id,command_id,position,mime_type,data,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
@@ -718,7 +748,7 @@ impl AgentStore {
         }
         event(&mut tx, &mut out,&r.scope,&r.session_id,json!({"type":"submission","submissionId":ordinal,"turnId":r.turn_id,"status":"accepted"})).await?;
         if let (true, Some(reply)) = (placed, &r.reply) {
-            let images = command_images(&mut tx, &r.scope, &r.session_id, &command).await?;
+            let images = command_attachments(&mut tx, &r.scope, &r.session_id, &command).await?;
             message(
                 &mut tx,
                 &r.scope,
@@ -880,7 +910,7 @@ impl AgentStore {
             sqlx::query("UPDATE commands SET status='completed' WHERE tenant_id=$1 AND agent_id=$2 AND session_id=$3 AND command_id=$4")
                 .bind(&s.tenant_id).bind(&s.agent_id).bind(id).bind(&cmd_id)
                 .execute(&mut *tx).await.map_err(db)?;
-            let images = command_images(&mut tx, s, id, &cmd_id).await?;
+            let images = command_attachments(&mut tx, s, id, &cmd_id).await?;
             let msg = user_message(&input, None, images);
             message(&mut tx, s, id, &cmd_id, 0, &msg).await?;
             event(&mut tx, &mut out, s, id, json!({"type":"run.finished","turnId":turn_id,"runId":cmd_id,"status":"completed","usage":{}})).await?;
@@ -1118,7 +1148,7 @@ impl AgentStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        let images = command_images(&mut tx, &w.scope, &w.session_id, &w.command_id).await?;
+        let images = command_attachments(&mut tx, &w.scope, &w.session_id, &w.command_id).await?;
         message(
             &mut tx,
             &w.scope,

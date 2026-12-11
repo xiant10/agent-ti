@@ -36,12 +36,14 @@ pub async fn prepare(
 }
 
 /// Puts the bytes into every image `messages` still carry; one whose bytes are gone becomes a note.
+/// Files become their notes and text in their message's text, as the model reads them.
 pub async fn fill(
     agent: &Agent,
     scope: &UserScope,
     session_id: &str,
     messages: &mut [Message],
 ) -> StoreResult<()> {
+    render_files(messages);
     let ids: Vec<String> = messages
         .iter()
         .flat_map(|m| {
@@ -80,6 +82,18 @@ pub async fn fill(
         }
     }
     Ok(())
+}
+
+/// Each user message's files, for a model request: after the typed text, a note per file and the
+/// text its part carried, inside `<file>` so it stays apart from what the person typed. File text
+/// stays in the message on every round, as text does, until compaction summarizes it.
+pub fn render_files(messages: &mut [Message]) {
+    for m in messages.iter_mut() {
+        if m.role == "user" && !m.files.is_empty() {
+            m.content = agent_ti_core::with_files(&m.content, &m.files, false);
+            m.files.clear();
+        }
+    }
 }
 
 fn to_notes(m: &mut Message) {

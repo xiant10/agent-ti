@@ -405,6 +405,7 @@ async fn give(
         reply: None,
         when_busy: Some(if m.urgent { "steer" } else { "followUp" }.into()),
         images: vec![],
+        files: vec![],
     };
     match agent.store.admit(submit).await {
         Ok(_) => {}
@@ -531,6 +532,7 @@ async fn tell(host: &Arc<Host>, agent: &Agent, m: &TaskMessage) -> agent_ti_stor
         reply: None,
         when_busy: Some(if m.urgent { "steer" } else { "followUp" }.into()),
         images: vec![],
+        files: vec![],
     };
     match agent.store.admit(submit).await {
         Ok(_) => {}

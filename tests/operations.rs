@@ -52,6 +52,7 @@ fn submit(s: &UserScope, id: &str, key: &str) -> Submit {
         reply: None,
         when_busy: None,
         images: vec![],
+        files: vec![],
     }
 }
 fn done(tokens: (u64, u64)) -> Completion {

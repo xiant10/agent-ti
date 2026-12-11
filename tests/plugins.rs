@@ -170,6 +170,7 @@ async fn before_prompt_answers_without_model_and_model_sees_exchange_in_next_tur
             }),
             when_busy: None,
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap();
@@ -340,6 +341,7 @@ async fn when_busy_reject_returns_conflict() {
             reply: None,
             when_busy: Some("queue".into()),
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap();
@@ -361,6 +363,7 @@ async fn when_busy_reject_returns_conflict() {
             }),
             when_busy: Some("reject".into()),
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap_err();
@@ -407,6 +410,7 @@ impl SessionHistory for MockSessionHistory {
             source: Some("greeter".into()),
             thinking: vec![],
             images: vec![],
+            files: vec![],
         });
         Box::pin(async { Ok(()) })
     }
@@ -683,6 +687,7 @@ async fn model_and_tool_hooks_pipeline() {
                 source: None,
                 thinking: vec![],
                 images: vec![],
+                files: vec![],
             },
             input_tokens: 10,
             output_tokens: 5,
